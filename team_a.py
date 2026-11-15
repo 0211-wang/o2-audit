@@ -1,0 +1,232 @@
+"""A-side rule judge for the O2 audit pipeline (team-0.2 contract).
+
+The pipeline calls ``judge(context, b_result, artifact)`` and expects an AResult
+dict. ``artifact["rule"]`` carries the frozen rule text and version, and
+``artifact["config"]`` carries the run configuration; both are already verified
+against the artifact manifest before this module runs.
+
+Only R014 is implemented in this commit. Every other rule returns a *legal*
+``execution_status=error`` result instead of a guessed verdict, so an unfinished
+rule can never be mistaken for a real ``ambiguous``.
+
+R014 (进阶规则 3.0): 包装“批次号”须为真实公历日期 YYYYMMDD、一个半角连字符、
+3 位数字流水号。非法日期或字段结构错误判为 reject。
+"""
+
+from __future__ import annotations
+
+import datetime as _datetime
+import re
+import unicodedata
+
+CONTRACT_VERSION = "team-0.2"
+
+FACT_OBSERVED = "observed"
+FACT_ABSENT = "absent"
+FACT_UNREADABLE = "unreadable"
+FACT_NOT_SUBMITTED = "not_submitted"
+FACT_UNKNOWN = "unknown"
+
+_BATCH_NUMBER = re.compile(r"(\d{8})-(\d{3})")
+
+# Reserved so later rule families share one vocabulary instead of inventing codes.
+REASON_RULE_NOT_APPLICABLE = "rule_not_applicable"
+
+
+# --------------------------------------------------------------------------
+# shared capabilities (reused by every rule; nothing here knows a rule ID)
+# --------------------------------------------------------------------------
+
+def normalize_text(value) -> str:
+    """Rule-general text normalisation: Unicode NFKC, then strip outer spaces."""
+    if value is None:
+        return ""
+    return unicodedata.normalize("NFKC", str(value)).strip()
+
+
+def model_key(value) -> str:
+    """型号归一化: NFKC, ignore Latin case, half-width spaces and hyphens.
+
+    ``O``/``0`` and ``I``/``1`` stay distinct on purpose (总则 §3).
+    """
+    text = normalize_text(value)
+    text = text.replace("-", "").replace(" ", "")
+    return text.casefold()
+
+
+def parse_date(year: int, month: int, day: int):
+    """Return a real Gregorian date, or None when the triple is not a valid day."""
+    try:
+        return _datetime.date(year, month, day)
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# R014
+# --------------------------------------------------------------------------
+
+def check_batch_number(value) -> tuple[bool, str, str]:
+    """Validate an observed R014 batch number. Returns (ok, reason_code, reason)."""
+    text = normalize_text(value)
+    if not text:
+        return False, "batch_number_unreadable", "批次号字段为空，无法判读。"
+
+    match = _BATCH_NUMBER.fullmatch(text)
+    if match is None:
+        return (
+            False,
+            "batch_number_invalid_format",
+            "批次号须为 8 位日期、一个半角连字符、恰好 3 位流水号；当前值结构不符。",
+        )
+
+    digits, serial = match.groups()
+    date = parse_date(int(digits[0:4]), int(digits[4:6]), int(digits[6:8]))
+    if date is None:
+        return (
+            False,
+            "batch_number_invalid_date",
+            f"批次号日期 {digits[0:4]}-{digits[4:6]}-{digits[6:8]} 不是真实公历日期。",
+        )
+
+    return (
+        True,
+        "batch_number_valid",
+        f"批次号为真实公历日期 {date.isoformat()}，流水号 {serial} 恰好三位。",
+    )
+
+
+def _judge_r014(context, facts, evidence_ids):
+    fact = facts.get("batch_number")
+    if fact is None:
+        return _decision(
+            "ambiguous", "applicable", "batch_number_unknown",
+            "未收到批次号的抽取结果，无法核验格式与日期。", [],
+        )
+
+    refs = _evidence_refs(fact, evidence_ids)
+    status = fact.get("status")
+    if status == FACT_OBSERVED:
+        ok, code, reason = check_batch_number(fact.get("value"))
+        return _decision("pass" if ok else "reject", "applicable", code, reason, refs)
+    if status == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "batch_number_unreadable",
+            "批次号区域不可读，不能确认日期与流水号，按证据不足处理。", refs,
+        )
+    if status == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "batch_number_missing",
+            "完整清晰的检查范围内没有批次号字段，按字段缺失判为不符合。", refs,
+        )
+    if status == FACT_NOT_SUBMITTED:
+        return _decision(
+            "ambiguous", "applicable", "batch_number_not_submitted",
+            "包装材料未提交，无法核验批次号，按证据不足处理。", refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "batch_number_unknown",
+        "批次号状态未知，无法形成确定结论。", refs,
+    )
+
+
+HANDLERS = {
+    "R014": _judge_r014,
+}
+
+
+# --------------------------------------------------------------------------
+# contract plumbing
+# --------------------------------------------------------------------------
+
+def _fact_map(b_result):
+    """Index facts by name, accepting both the ``key`` and ``name`` spellings."""
+    facts = {}
+    for fact in b_result.get("facts") or []:
+        if not isinstance(fact, dict):
+            continue
+        name = fact.get("key") or fact.get("name")
+        if isinstance(name, str) and name:
+            facts[name] = fact
+    return facts
+
+
+def _evidence_refs(fact, evidence_ids):
+    """Keep only references that really exist in this unit's B evidence."""
+    refs = fact.get("evidence_refs") or []
+    if not isinstance(refs, list):
+        return []
+    return [ref for ref in refs if isinstance(ref, str) and ref in evidence_ids]
+
+
+def _decision(verdict, applicability, reason_code, reason, evidence_refs):
+    return {
+        "verdict": verdict,
+        "applicability": applicability,
+        "reason_code": reason_code,
+        "reason": reason,
+        "evidence_refs": list(evidence_refs),
+    }
+
+
+def _ar_result(unit_id, rule_id, decision):
+    return {
+        "schema_version": CONTRACT_VERSION,
+        "unit_id": unit_id,
+        "execution_status": "completed",
+        "verdict": decision["verdict"],
+        "applicability": decision["applicability"],
+        "reason_code": decision["reason_code"],
+        "reason": decision["reason"],
+        "evidence_refs": decision["evidence_refs"],
+        "hit_rules": [rule_id],
+        "rule_results": [{
+            "rule_id": rule_id,
+            "status": decision["verdict"],
+            "reason": decision["reason"],
+            "evidence_refs": decision["evidence_refs"],
+        }],
+    }
+
+
+def _error_result(unit_id, code, message):
+    return {
+        "schema_version": CONTRACT_VERSION,
+        "unit_id": unit_id,
+        "execution_status": "error",
+        "error_code": code,
+        "error_message": message,
+    }
+
+
+def judge(context, b_result, artifact):
+    """Turn B's facts/evidence into an AResult for one audit unit."""
+    unit_id = context.get("audit_unit_id")
+    rule = (artifact or {}).get("rule") or {}
+    rule_id = rule.get("rule_id") or context.get("rule_id")
+
+    if b_result.get("execution_status") != "completed":
+        return _error_result(unit_id, "b_execution_error", "提取阶段失败，无法进入判定。")
+
+    if rule.get("rule_id") and rule["rule_id"] != context.get("rule_id"):
+        return _error_result(
+            unit_id, "rule_artifact_mismatch",
+            f"产物规则 {rule['rule_id']} 与任务规则 {context.get('rule_id')} 不一致。",
+        )
+    if rule.get("version") is not None and str(rule["version"]) != str(context.get("rule_version")):
+        return _error_result(
+            unit_id, "rule_version_mismatch",
+            f"产物规则版本 {rule['version']} 与任务版本 {context.get('rule_version')} 不一致。",
+        )
+
+    handler = HANDLERS.get(rule_id)
+    if handler is None:
+        return _error_result(unit_id, "rule_not_implemented", f"{rule_id} 的判定尚未实现。")
+
+    evidence_ids = {
+        item.get("evidence_id")
+        for item in b_result.get("evidence") or []
+        if isinstance(item, dict)
+    }
+    decision = handler(context, _fact_map(b_result), evidence_ids)
+    return _ar_result(unit_id, rule_id, decision)

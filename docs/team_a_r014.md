@@ -1,0 +1,91 @@
+# A 侧判定适配器：R014（团队契约 team-0.2）
+
+本文件说明 `team_a.py` 的判定口径、错误码，以及接入 C 侧流水线时对 B 的硬性要求。
+规则原文见 `01_规则包/进阶规则60条.md` 的 R014 条。
+
+## 1. 接入方式
+
+```python
+from team_a import judge
+a_result = judge(context, b_result, artifact)
+```
+
+- `context`：官方审核单元（`audit_unit_id` / `rule_id` / `rule_version` / `materials` …）
+- `b_result`：B 的 `team-0.2` 结果，含 `facts` 与 `evidence`
+- `artifact`：`build` 产出的策略对象，含已校验的 `rule`（原文与版本）和 `config`
+
+返回值是 `team-0.2` 的 AResult，由 C 的 `AuditPipeline` 映射成协议 1.3.1 的输出。
+
+## 2. 判定顺序
+
+所有规则共用同一台判定机，R014 只是其中一份配置：
+
+1. **版本/规则一致性**：产物里的 `rule_id`、`version` 必须与任务一致，否则 `error`；
+2. **上游故障**：`b_result.execution_status != completed` → `error`，绝不用 `ambiguous` 掩盖；
+3. **取事实**：按 `key`（或 `name`）取 `batch_number`；
+4. **四列判定**：适用 → 通过 → 驳回 → 未知；
+5. **引用证据**：只保留 `evidence_refs` 中真实存在于本单元 `evidence` 的 ID。
+
+## 3. R014 四列
+
+| 适用条件 | 通过条件 | 驳回条件 | 未知条件 |
+|---|---|---|---|
+| 无附加前置条件（格式类规则，一律 applicable） | 值经 NFKC + 去首尾空白后匹配 `^\d{8}-\d{3}$`，且 8 位日期是真实公历日期 | 结构不符（位数、连字符、流水号非 3 位）或日期非法（如 2 月 30 日、非闰年 2 月 29 日） | 字段不可读；包装材料未提交；事实缺失或状态未知 |
+
+补充口径：
+
+- **NFKC**：`２０２４０２２９－００７` 归一化后等价于 `20240229-007`（总则 §3）。
+- **不猜日期**：`20310229` 是 2031 年 2 月 29 日，2031 不是闰年，判 `reject`，不是 `ambiguous`。
+- **不补零**：流水号 `07` 不等于 `007`，判 `reject`。
+- **不可读 ≠ 缺失**：`unreadable` 判 `ambiguous`；只有在"完整清晰的检查范围内确认没有该字段"时才用 `absent → reject`。
+- **未提交包装**：判 `ambiguous`，不用 `reject`（R014 原文没有把"未提交包装"写成不符合条件）。
+
+## 4. reason_code 词表
+
+| reason_code | 结论 | 含义 |
+|---|---|---|
+| `batch_number_valid` | pass | 结构合法且日期真实 |
+| `batch_number_invalid_format` | reject | 位数、连字符或流水号结构不符 |
+| `batch_number_invalid_date` | reject | 8 位数字不是真实公历日期 |
+| `batch_number_missing` | reject | 完整检查范围内无该字段 |
+| `batch_number_unreadable` | ambiguous | 字段区域不可读 |
+| `batch_number_not_submitted` | ambiguous | 包装材料未提交 |
+| `batch_number_unknown` | ambiguous | 事实缺失或状态未知 |
+| `rule_not_implemented` | error | 该规则尚未实现（R014 之外） |
+| `rule_version_mismatch` / `rule_artifact_mismatch` | error | 产物与任务不一致 |
+| `b_execution_error` | error | B 阶段失败 |
+
+`rule_not_implemented` 是刻意设计的：未实现的规则必须显式失败，不能退化成 `ambiguous` 冒充正常判定。
+
+## 5. 对 B 的硬性要求
+
+协议规定「需要看图才能判断的 completed 结果至少一条有效材料引用」，R014 不在豁免清单里。因此：
+
+1. **每次 completed 都要至少一条 evidence**，且 `fact.evidence_refs` 指向它；
+2. `unreadable` 和 `absent` 也必须给证据（遮挡区域或字段所在整图），否则官方校验器会判 `required_visual_evidence_missing`，整条预测变成 `error`；
+3. 事实名统一用 `batch_number`（`key` 与 `name` 两种写法本模块都接受）；
+4. 证据字段名请统一为 `evidence_text`：C 的流水线按这个键取值，B 当前 `ocr_extractor.py` 用的是 `text`。
+
+已知待对齐（不属本提交范围）：`src/evidence/ocr_extractor.py` 的 `extract(context, read_material)` 目前按单个 `material_id` 读材料、返回体缺 `unit_id` 与 `missing_materials/conflicts/warnings`，还不是流水线要求的适配器签名，需要 B 补一层 `team_b.py`。
+
+## 6. 已验证
+
+```bash
+python -B -m unittest tests.test_team_a -v
+```
+
+- 21 个用例全过（1 个需要 `O2_OFFICIAL_DIR`，设置后一并运行）；
+- 其中的 `PublishedValidatorTests` 用官方 `02_协议与评分/校验工具` 的 `contracts.py` + `output.schema.json` 校验由 AResult 组装出的预测，确认能过正式契约。
+
+## 7. 后续 60 条的推进顺序
+
+按"不依赖 OCR 质量、最容易判对"排序，先拿确定性分数：
+
+1. **F03 格式**（R013–R018）：正则、日期、单位；
+2. **F07 数值**（R037–R042）：区间、换算、百分比、1% 容差；
+3. **F08 文件时效**（R043–R048）：闭区间、作废、撤回日；
+4. **F09 跨源一致**（R049–R054）：三方编号、组件映射；
+5. **F02 型号**（R007–R012）：归一化、主/兼容型号、O/0；
+6. **F04/F05 位置与图形**（R019–R030）：依赖 bbox，先等 B 的几何证据稳定；
+7. **F01 证据完整性**（R001–R006）：依赖材料与视图元数据；
+8. **F10 边界**（R055–R060）：适用性短路 + R059/R060 语义缺口，单独写澄清产物。
