@@ -1,0 +1,129 @@
+"""O2 C-side CLI for the R014 build and infer milestone."""
+
+import argparse
+import json
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+
+from src.artifacts import build, load_artifacts
+from src.pipeline import AuditPipeline
+from src.protocol import Protocol
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def _write_run(output, trace_path, predictions, traces):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    created = []
+    try:
+        with output.open("x", encoding="utf-8", newline="\n") as predictions_file:
+            created.append(output)
+            with trace_path.open("x", encoding="utf-8", newline="\n") as trace_file:
+                created.append(trace_path)
+                for stream, rows in ((predictions_file, predictions), (trace_file, traces)):
+                    for row in rows:
+                        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+    except (OSError, ValueError):
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _reject_overwrite(output, trace_path, artifacts):
+    for path in (output, trace_path):
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"Run output already exists: {path}")
+        if path.resolve().is_relative_to(artifacts.resolve()):
+            raise ValueError(f"Run output cannot be inside the artifact directory: {path}")
+
+
+def _infer(args, protocol):
+    output = args.out
+    trace_path = output.with_name(output.name + ".trace.jsonl")
+    _reject_overwrite(output, trace_path, args.artifacts)
+    artifacts = load_artifacts(args.artifacts, protocol)
+    contexts = protocol.read_rows(args.input, missing_ok=False)
+    if not contexts:
+        raise ValueError("Input JSONL contains no audit units")
+
+    def usable_unit_id(context):
+        return context.get("audit_unit_id") if isinstance(context, dict) else None
+
+    unit_ids = (usable_unit_id(context) for context in contexts)
+    duplicates = {uid for uid, count in Counter(uid for uid in unit_ids if isinstance(uid, str)).items() if count > 1}
+    pipeline = AuditPipeline(protocol, PROJECT_DIR)
+    predictions, traces = [], []
+    unresolved = 0
+    for index, context in enumerate(contexts, start=1):
+        uid = usable_unit_id(context)
+        issues = protocol.input_errors(context)
+        if isinstance(uid, str) and uid in duplicates:
+            issues.append("duplicate_input_id")
+        artifact = None
+        if not issues:
+            artifact = artifacts.get((context["rule_id"], context["rule_version"]))
+            if artifact is None:
+                issues.append("artifact_not_found")
+        if issues:
+            traces.append(
+                {
+                    "input_record": index,
+                    "audit_unit_id": uid if isinstance(uid, str) else None,
+                    "execution_status": "unresolved",
+                    "artifact_version": None,
+                    "artifact_sha256": None,
+                    "diagnostic": issues,
+                }
+            )
+            unresolved += 1
+            continue
+        prediction, trace = pipeline.run_unit(args.input, context, artifact)
+        predictions.append(prediction)
+        traces.append(trace)
+        if trace.get("failed_stage") == "adapters":
+            unresolved += 1
+
+    _write_run(output, trace_path, predictions, traces)
+    errors = sum(row["execution_status"] == "error" for row in predictions)
+    print(
+        json.dumps(
+            {"units": len(contexts), "predictions": len(predictions), "execution_errors": errors, "trace": str(trace_path)},
+            ensure_ascii=False,
+        )
+    )
+    if unresolved:
+        print(f"{unresolved} unit(s) could not start. See {trace_path}.", file=sys.stderr)
+    return int(bool(unresolved))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--official-dir", type=Path, default=os.environ.get("O2_OFFICIAL_DIR"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    build_command = commands.add_parser("build", help="Build versioned rule/config artifacts")
+    for name in ("rules", "config", "out"):
+        build_command.add_argument(f"--{name}", type=Path, required=True)
+    infer_command = commands.add_parser("infer", help="Run the A/B adapters and write official predictions")
+    for name in ("input", "artifacts", "out"):
+        infer_command.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args()
+    if args.official_dir is None:
+        parser.error("Set O2_OFFICIAL_DIR or pass --official-dir before the subcommand")
+
+    try:
+        protocol = Protocol(args.official_dir)
+        if args.command == "build":
+            build(args.rules, args.config, args.out, protocol)
+            print(args.out / "artifact_manifest.json")
+            return 0
+        return _infer(args, protocol)
+    except (OSError, ValueError) as exc:
+        print(f"o2: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

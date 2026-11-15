@@ -1,0 +1,260 @@
+"""End-to-end CLI checks using synthetic contract cases and the official validator."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+FIXTURES = PROJECT / "tests" / "fixtures" / "contracts"
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def write_jsonl(path, rows):
+    with path.open("w", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+class PipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        official_dir = os.environ.get("O2_OFFICIAL_DIR")
+        if not official_dir:
+            raise RuntimeError("Set O2_OFFICIAL_DIR to the extracted official package")
+        cls.official_dir = Path(official_dir).expanduser().resolve()
+        cls.r014_cases = json.loads(
+            (FIXTURES / "r014" / "cases.json").read_text(encoding="utf-8")
+        )
+        cls.state_cases = json.loads(
+            (FIXTURES / "states.json").read_text(encoding="utf-8")
+        )
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.workspace = Path(temporary.name).resolve()
+        self.input_path = self.workspace / "input.jsonl"
+        self.config_path = self.workspace / "config.json"
+        self.rules_path = self.workspace / "rules.jsonl"
+        self.artifacts = self.workspace / "artifacts"
+        self.predictions = self.workspace / "predictions.jsonl"
+        self.trace = self.workspace / "predictions.jsonl.trace.jsonl"
+        self.config_path.write_text('{"mode":"mock"}\n', encoding="utf-8")
+        write_jsonl(
+            self.rules_path,
+            [
+                {"rule_id": "R014", "version": "3.0", "rule_text": "Synthetic R014 fixture."},
+                {"rule_id": "B001", "version": "3.0", "rule_text": "Synthetic B001 state fixture."},
+            ],
+        )
+        shutil.copytree(FIXTURES / "r014" / "assets", self.workspace / "assets")
+
+    def run_cli(self, *args):
+        env = dict(os.environ)
+        pythonpath = [str(self.workspace), env.get("PYTHONPATH")]
+        env["PYTHONPATH"] = os.pathsep.join(part for part in pythonpath if part)
+        return subprocess.run(
+            [sys.executable, "-B", str(PROJECT / "app.py"), *map(str, args)],
+            cwd=self.workspace,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+
+    def build(self):
+        completed = self.run_cli(
+            "--official-dir",
+            self.official_dir,
+            "build",
+            "--rules",
+            self.rules_path,
+            "--config",
+            self.config_path,
+            "--out",
+            self.artifacts,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        manifest = self.artifacts / "artifact_manifest.json"
+        return json.loads(manifest.read_text(encoding="utf-8"))["entries"]
+
+    def infer(self):
+        return self.run_cli(
+            "infer",
+            "--input",
+            self.input_path,
+            "--artifacts",
+            self.artifacts,
+            "--out",
+            self.predictions,
+        )
+
+    def assert_no_predictions(self):
+        if self.predictions.exists():
+            self.assertEqual(read_jsonl(self.predictions), [])
+
+    def test_shared_mock_contract_and_fault_isolation(self):
+        cases = self.r014_cases + self.state_cases
+        write_jsonl(self.input_path, [case["context"] for case in cases])
+        entries = self.build()
+        by_rule = {(entry["rule_id"], entry["rule_version"]): entry for entry in entries}
+        self.assertEqual(set(by_rule), {("R014", "3.0"), ("B001", "3.0")})
+        for entry in entries:
+            policy = self.artifacts / entry["path"]
+            self.assertEqual(hashlib.sha256(policy.read_bytes()).hexdigest(), entry["sha256"])
+
+        completed = self.infer()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        predictions = read_jsonl(self.predictions)
+        traces = read_jsonl(self.trace)
+        unit_ids = [case["context"]["audit_unit_id"] for case in cases]
+        self.assertEqual([row["audit_unit_id"] for row in predictions], unit_ids)
+        self.assertEqual([row["audit_unit_id"] for row in traces], unit_ids)
+        self.assertEqual(len({row["trace_id"] for row in predictions}), len(cases))
+        for case, prediction, trace in zip(cases, predictions, traces):
+            with self.subTest(case=case["name"]):
+                context = case["context"]
+                for key, expected in case["expected"].items():
+                    self.assertEqual(prediction[key], expected, key)
+                self.assertEqual(prediction["rule_id"], context["rule_id"])
+                self.assertEqual(prediction["rule_version"], context["rule_version"])
+                entry = by_rule[(context["rule_id"], context["rule_version"])]
+                self.assertEqual(prediction["artifact_version"], entry["artifact_version"])
+                self.assertEqual(trace["artifact_sha256"], entry["sha256"])
+                for key in ("trace_id", "artifact_version", "execution_status", "evidence"):
+                    self.assertEqual(trace[key], prediction[key], key)
+                source_pages = {
+                    (material["material_id"], material["page_index"])
+                    for material in context["materials"]
+                }
+                for evidence in prediction["evidence"]:
+                    self.assertIn((evidence["material_id"], evidence["page_index"]), source_pages)
+
+    def test_duplicate_json_key_rejects_the_batch(self):
+        self.build()
+        write_jsonl(self.input_path, [self.r014_cases[0]["context"]])
+        with self.input_path.open("a", encoding="utf-8") as stream:
+            stream.write('{"audit_unit_id":"first","audit_unit_id":"second"}\n')
+        completed = self.infer()
+        self.assertNotEqual(completed.returncode, 0)
+        self.assert_no_predictions()
+
+    def test_tampered_policy_rejects_inference(self):
+        entries = self.build()
+        entry = next(entry for entry in entries if entry["rule_id"] == "R014")
+        with (self.artifacts / entry["path"]).open("ab") as stream:
+            stream.write(b"\n")
+        write_jsonl(self.input_path, [self.r014_cases[0]["context"]])
+        completed = self.infer()
+        self.assertNotEqual(completed.returncode, 0)
+        self.assert_no_predictions()
+
+    def test_unbound_rule_keeps_healthy_predictions_without_fabricating_version(self):
+        self.build()
+        healthy = self.r014_cases[0]["context"]
+        unbound = dict(healthy, audit_unit_id="test_unbound_version", rule_version="9.9")
+        write_jsonl(self.input_path, [unbound, healthy])
+        completed = self.infer()
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(
+            [row["audit_unit_id"] for row in read_jsonl(self.predictions)],
+            [healthy["audit_unit_id"]],
+        )
+        failed_trace = next(
+            row for row in read_jsonl(self.trace) if row["audit_unit_id"] == unbound["audit_unit_id"]
+        )
+        self.assertIsNone(failed_trace["artifact_version"])
+        self.assertIsNone(failed_trace["artifact_sha256"])
+
+    def test_team_adapters_use_real_artifact_and_material_reader(self):
+        (self.workspace / "test_team_adapters.py").write_text(
+            textwrap.dedent(
+                """
+                def extract(context, read_material):
+                    material = context["materials"][0]
+                    assert read_material(material["material_id"]).startswith(bytes.fromhex("89504e47"))
+                    return dict(
+                        schema_version="team-0.2", unit_id=context["audit_unit_id"],
+                        execution_status="completed", facts=[], missing_materials=[],
+                        conflicts=[], warnings=[], evidence=[dict(
+                            evidence_id="e1", material_id=material["material_id"],
+                            source="package_image", location="包装正面",
+                            page=material["page_index"], evidence_text="合成材料",
+                            bbox=None, confidence=None,
+                        )],
+                    )
+
+                def judge(context, extracted, artifact):
+                    assert extracted["evidence"][0]["evidence_id"] == "e1"
+                    assert artifact["rule"]["rule_id"] == context["rule_id"]
+                    assert artifact["rule"]["version"] == context["rule_version"]
+                    assert artifact["rule"]["rule_text"] == "Synthetic R014 fixture."
+                    assert artifact["config"]["mode"] == "team"
+                    return dict(
+                        schema_version="team-0.2", unit_id=context["audit_unit_id"],
+                        execution_status="completed", verdict="pass",
+                        applicability="applicable", reason_code="synthetic_check",
+                        reason="通过合成接入测试", evidence_refs=["e1"],
+                        hit_rules=[], rule_results=[],
+                    )
+                """
+            ),
+            encoding="utf-8",
+        )
+        self.config_path.write_text(
+            json.dumps({
+                "mode": "team",
+                "extractor": "test_team_adapters:extract",
+                "judge": "test_team_adapters:judge",
+            }),
+            encoding="utf-8",
+        )
+        self.build()
+        context = dict(self.r014_cases[0]["context"], audit_unit_id="test_team_context")
+        write_jsonl(self.input_path, [context])
+        completed = self.infer()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        (prediction,) = read_jsonl(self.predictions)
+        self.assertEqual(prediction["audit_unit_id"], context["audit_unit_id"])
+        self.assertEqual(prediction["execution_status"], "completed")
+        self.assertEqual(prediction["reason_code"], "synthetic_check")
+        self.assertEqual(prediction["evidence"], [{
+            "material_id": context["materials"][0]["material_id"],
+            "page_index": context["materials"][0]["page_index"],
+            "fact": "合成材料",
+        }])
+
+    def test_missing_team_adapter_fails_without_mock_fallback(self):
+        self.config_path.write_text(
+            json.dumps({
+                "mode": "team",
+                "extractor": "nonexistent_o2_test_adapter:extract",
+                "judge": "nonexistent_o2_test_adapter:judge",
+            }),
+            encoding="utf-8",
+        )
+        self.build()
+        context = self.r014_cases[0]["context"]
+        write_jsonl(self.input_path, [context])
+        completed = self.infer()
+        self.assertNotEqual(completed.returncode, 0)
+        (prediction,) = read_jsonl(self.predictions)
+        self.assertEqual(prediction["audit_unit_id"], context["audit_unit_id"])
+        self.assertEqual(prediction["execution_status"], "error")
+        self.assertIsNone(prediction["label"])
+
+
+if __name__ == "__main__":
+    unittest.main()

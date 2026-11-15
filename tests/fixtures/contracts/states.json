@@ -1,0 +1,150 @@
+[
+  {
+    "name": "not_applicable",
+    "context": {
+      "audit_unit_id": "mock_unit_not_applicable",
+      "sample_id": "mock_sample_not_applicable",
+      "rule_id": "B001",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {
+        "market": "Q",
+        "category": "收纳盒",
+        "power_mode": "可充电"
+      },
+      "materials": []
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_not_applicable",
+      "execution_status": "completed",
+      "facts": [],
+      "evidence": [],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": [],
+      "objects": [],
+      "relations": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_not_applicable",
+      "execution_status": "completed",
+      "verdict": "pass",
+      "applicability": "not_applicable",
+      "reason_code": "rule_not_applicable",
+      "reason": "申报类别为收纳盒，B001 不适用。",
+      "evidence_refs": [],
+      "hit_rules": [],
+      "rule_results": [
+        {
+          "rule_id": "B001",
+          "status": "not_applicable",
+          "reason": "申报类别为收纳盒，B001 不适用。",
+          "evidence_refs": []
+        }
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "pass",
+      "applicability": "not_applicable",
+      "reason_code": "rule_not_applicable",
+      "evidence": []
+    }
+  },
+  {
+    "name": "unknown_applicability",
+    "context": {
+      "audit_unit_id": "mock_unit_unknown_applicability",
+      "sample_id": "mock_sample_unknown_applicability",
+      "rule_id": "B001",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {
+        "market": "Q",
+        "category": "桌面灯"
+      },
+      "materials": []
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_unknown_applicability",
+      "execution_status": "completed",
+      "facts": [],
+      "evidence": [],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": [],
+      "objects": [],
+      "relations": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_unknown_applicability",
+      "execution_status": "completed",
+      "verdict": "ambiguous",
+      "applicability": "unknown",
+      "reason_code": "applicability_unknown",
+      "reason": "未提供判断适用性所需的供电方式。",
+      "evidence_refs": [],
+      "hit_rules": [],
+      "rule_results": [
+        {
+          "rule_id": "B001",
+          "status": "ambiguous",
+          "reason": "未提供判断适用性所需的供电方式。",
+          "evidence_refs": []
+        }
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "ambiguous",
+      "applicability": "unknown",
+      "reason_code": "applicability_unknown",
+      "evidence": []
+    }
+  },
+  {
+    "name": "injected_read_failure",
+    "context": {
+      "audit_unit_id": "mock_unit_injected_read_failure",
+      "sample_id": "mock_sample_injected_read_failure",
+      "rule_id": "R014",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {},
+      "materials": [
+        {
+          "material_id": "mock_material_injected_read_failure",
+          "role": "package_photos",
+          "relative_path": "assets/placeholder.png",
+          "media_type": "image/png",
+          "page_index": 1
+        }
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_injected_read_failure",
+      "execution_status": "error",
+      "facts": [],
+      "evidence": [],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": [],
+      "error_code": "material_read_failed",
+      "error_message": "合成夹具模拟包装图读取失败。"
+    },
+    "a_result": null,
+    "expected": {
+      "execution_status": "error",
+      "label": null,
+      "applicability": null,
+      "reason_code": "execution_error",
+      "evidence": [],
+      "error_code": "material_read_failed"
+    }
+  }
+]
