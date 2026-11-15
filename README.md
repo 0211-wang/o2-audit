@@ -16,6 +16,14 @@ python -B -m unittest discover -s tests -v
 
 Windows PowerShell 中可以执行 `py -3.11 -m venv .venv`，后续命令用 `.\.venv\Scripts\python.exe` 代替 `python`，并执行 `$env:O2_OFFICIAL_DIR = 'C:\路径\O2_AI商品审核官_资料包'`。设置该变量后运行共享测试。CLI 也接受写在子命令前的 `--official-dir`。
 
+GitHub Actions 的 **R014 offline tests** 工作流会在发往 `main` 的 PR 和 `main` 更新时运行离线组件测试。它用合成 PNG 检查 B 的读取和故障路径，并用合成夹具检查 C 的结果接口和证据映射。以下命令可在本地重复这组测试，所需文件都在仓库内。
+
+```bash
+python -B -m unittest discover -s tests -p test_offline.py -v
+```
+
+官方 Schema 与校验器测试仍使用本节的 `O2_OFFICIAL_DIR`。四张公开原图的联调按第 3 节运行。
+
 ## 2. Mock 演示
 
 ```bash
