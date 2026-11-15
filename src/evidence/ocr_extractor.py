@@ -1,188 +1,171 @@
-"""
-OCR Extractor - 阶段 3：接真实 OCR，跑通 R014 闭环。
-使用 RapidOCR 本地识别。
-R014 只抽 batch_number 原始字符串，保留前导零和原始字符。
-"""
+"""Read R014 package photos through the C adapter and extract batch numbers."""
 
-import os
 import re
-import uuid
-from typing import Callable, Dict, Any, Optional
-from dotenv import load_dotenv
+from collections.abc import Callable
+from functools import lru_cache
+from numbers import Real
 
+from .image_utils import get_image_size, pixel_bbox_to_normalized
 from .types import (
-    FACT_STATUS_OBSERVED, FACT_STATUS_UNREADABLE, FACT_STATUS_ABSENT,
-    EXECUTION_COMPLETED, EXECUTION_ERROR
+    EXECUTION_COMPLETED,
+    EXECUTION_ERROR,
+    FACT_STATUS_NOT_SUBMITTED,
+    FACT_STATUS_OBSERVED,
+    FACT_STATUS_UNREADABLE,
 )
-from .read_material import read_material
-from .image_utils import get_image_size, pixel_bbox_to_normalized, is_valid_image
-
-load_dotenv()
 
 
+_BATCH_LINE = re.compile(
+    r"^\s*(?:批\s*次\s*号|batch(?:\s+(?:number\b|no\b\.?))?\b)"
+    r"\s*[:：]?\s*(?P<value>.*)$",
+    re.IGNORECASE,
+)
+_UNREADABLE = "未从该包装照片中读出批次号。"
+
+
+@lru_cache(maxsize=1)
 def _get_ocr():
-    """延迟初始化 RapidOCR。"""
     from rapidocr_onnxruntime import RapidOCR
+
     return RapidOCR()
 
 
-def _extract_batch_number(texts: list) -> Optional[dict]:
-    """
-    从 OCR 结果里提取 R014 batch_number。
-    格式：8位日期 + "-" + 3位流水号
-    """
-    if not texts:
+def _result(unit_id: str, status: str = EXECUTION_COMPLETED) -> dict:
+    return {
+        "schema_version": "team-0.2",
+        "unit_id": unit_id,
+        "execution_status": status,
+        "facts": [],
+        "evidence": [],
+        "missing_materials": [],
+        "conflicts": [],
+        "warnings": [],
+    }
+
+
+def _error(unit_id: str, code: str, message: str) -> dict:
+    return {
+        **_result(unit_id, EXECUTION_ERROR),
+        "error_code": code,
+        "error_message": message,
+    }
+
+
+def _bounding_box(polygon, width: int, height: int) -> list[float] | None:
+    if not isinstance(polygon, (list, tuple)) or len(polygon) != 4:
         return None
-
-    pattern = r'\b(\d{8}-\d{3})\b'
-    for item in texts:
-        text = item.get("text", "").strip()
-        match = re.search(pattern, text)
-        if match:
-            return {
-                "value": match.group(1),
-                "bbox": item.get("bbox"),
-                "raw_text": text,
-            }
-
-    loose_pattern = r'\b(\d{6,8}\-\d{2,4})\b'
-    for item in texts:
-        text = item.get("text", "").strip()
-        match = re.search(loose_pattern, text)
-        if match:
-            return {
-                "value": match.group(1),
-                "bbox": item.get("bbox"),
-                "raw_text": text,
-            }
-
+    if any(
+        not isinstance(point, (list, tuple)) or len(point) != 2
+        or not all(isinstance(coord, Real) and not isinstance(coord, bool) for coord in point)
+        for point in polygon
+    ):
+        return None
+    if any(not (0 <= x <= width and 0 <= y <= height) for x, y in polygon):
+        return None
+    xs, ys = zip(*polygon)
+    bbox = pixel_bbox_to_normalized([min(xs), min(ys), max(xs), max(ys)], width, height)
+    if bbox[0] < bbox[2] and bbox[1] < bbox[3]:
+        return bbox
     return None
 
 
-def extract(context: Dict[str, Any], read_material_fn: Callable = None) -> dict:
-    """阶段 3 主流程。"""
-    if read_material_fn is None:
-        read_material_fn = read_material
+def _observations(lines, width: int, height: int) -> list[tuple]:
+    if lines is None:
+        return []
+    if not isinstance(lines, (list, tuple)):
+        raise ValueError("OCR lines must be a sequence")
 
-    material_id = context.get("material_id", "")
-    page_index = context.get("page_index", 0)
+    observations = []
+    for line in lines:
+        if not isinstance(line, (list, tuple)) or len(line) != 3 or not isinstance(line[1], str):
+            raise ValueError("Invalid OCR line")
+        polygon, text, score = line
+        match = _BATCH_LINE.match(text)
+        if match is None:
+            continue
+        value = match["value"] or None
+        confidence = None
+        if isinstance(score, Real) and not isinstance(score, bool) and 0 <= score <= 1:
+            confidence = float(score)
+        observations.append((value, text if value is not None else _UNREADABLE,
+                             _bounding_box(polygon, width, height), confidence))
+    return observations
 
-    # 1. 读取材料
-    read_result = read_material_fn(material_id)
-    if not read_result["success"]:
-        return {
-            "schema_version": "team-0.2",
-            "execution_status": EXECUTION_ERROR,
-            "error_code": read_result.get("error_code"),
-            "error_msg": read_result.get("error_msg"),
-            "facts": [],
-            "evidence": [],
-        }
 
-    image_bytes = read_result["bytes"]
+def extract(
+    context: dict,
+    read_material: Callable[[str], bytes],
+    *,
+    ocr: Callable[[bytes], tuple] | None = None,
+) -> dict:
+    """Return OCR observations for the current audit unit, without deciding the rule."""
+    unit_id = context["audit_unit_id"]
+    photos = [material for material in context["materials"] if material["role"] == "package_photos"]
+    result = _result(unit_id)
+    if not photos:
+        result["missing_materials"].append("package_photos")
+        result["facts"].append({
+            "key": "batch_number",
+            "status": FACT_STATUS_NOT_SUBMITTED,
+            "value": None,
+            "evidence_refs": [],
+        })
+        return result
 
-    # 2. 校验图片
-    if not is_valid_image(image_bytes):
-        return {
-            "schema_version": "team-0.2",
-            "execution_status": EXECUTION_ERROR,
-            "error_code": "corrupt",
-            "error_msg": "image file is corrupted",
-            "facts": [],
-            "evidence": [],
-        }
+    first_observed = None
+    for photo in photos:
+        material_id = photo["material_id"]
+        try:
+            image_bytes = read_material(material_id)
+        except Exception:
+            return _error(unit_id, "material_read_failed", "无法读取已提交的包装照片。")
+        if not isinstance(image_bytes, bytes):
+            return _error(unit_id, "material_read_failed", "材料读取器未返回图像字节。")
+        size = get_image_size(image_bytes)
+        if size is None:
+            return _error(unit_id, "corrupt_image", "包装照片无法完整解码为 PNG 或 JPEG。")
 
-    img_size = get_image_size(image_bytes)
-    if not img_size:
-        return {
-            "schema_version": "team-0.2",
-            "execution_status": EXECUTION_ERROR,
-            "error_code": "cannot_read_dimensions",
-            "error_msg": "cannot read image dimensions",
-            "facts": [],
-            "evidence": [],
-        }
+        try:
+            if ocr is None:
+                ocr = _get_ocr()
+        except ImportError:
+            return _error(unit_id, "ocr_not_configured", "当前环境未安装或无法导入批次号识别器。")
+        except Exception:
+            return _error(unit_id, "ocr_failed", "无法初始化批次号识别器。")
+        try:
+            lines, _ = ocr(image_bytes)
+            observations = _observations(lines, *size)
+        except Exception:
+            return _error(unit_id, "ocr_failed", "批次号识别失败或返回了无效结果。")
 
-    img_width, img_height = img_size
-
-    # 3. 调 OCR
-    try:
-        ocr = _get_ocr()
-        result, _ = ocr(image_bytes)
-    except Exception as e:
-        return {
-            "schema_version": "team-0.2",
-            "execution_status": EXECUTION_ERROR,
-            "error_code": "ocr_failed",
-            "error_msg": f"OCR error: {str(e)}",
-            "facts": [],
-            "evidence": [],
-        }
-
-    # 整理格式
-    texts = []
-    if result:
-        for item in result:
-            bbox_pixels = item[0]
-            text = item[1]
-            xs = [p[0] for p in bbox_pixels]
-            ys = [p[1] for p in bbox_pixels]
-            bbox = [min(xs), min(ys), max(xs), max(ys)]
-            texts.append({"text": text, "bbox": bbox})
-
-    # 4. 提取 batch_number
-    matched = _extract_batch_number(texts)
-
-    fact_id = f"fact_{uuid.uuid4().hex[:8]}"
-    evidence_id = f"ev_{uuid.uuid4().hex[:8]}"
-
-    # 5. 构造 BResult
-    if matched:
-        bbox = matched.get("bbox")
-        norm_bbox = pixel_bbox_to_normalized(bbox, img_width, img_height) if bbox else None
-
-        return {
-            "schema_version": "team-0.2",
-            "execution_status": EXECUTION_COMPLETED,
-            "facts": [{
-                "fact_id": fact_id,
-                "name": "batch_number",
-                "status": FACT_STATUS_OBSERVED,
-                "value": matched["value"],
-                "evidence_refs": [evidence_id],
-            }],
-            "evidence": [{
+        for value, text, bbox, confidence in observations or [(None, _UNREADABLE, None, None)]:
+            evidence_id = f"batch_number_{len(result['evidence']) + 1}"
+            result["evidence"].append({
                 "evidence_id": evidence_id,
+                "source": "package_image",
                 "material_id": material_id,
-                "page": page_index,
-                "bbox": norm_bbox,
-                "text": matched.get("raw_text"),
-            }],
-        }
-    else:
-        if len(texts) == 0:
-            return {
-                "schema_version": "team-0.2",
-                "execution_status": EXECUTION_COMPLETED,
-                "facts": [{
-                    "fact_id": fact_id,
-                    "name": "batch_number",
-                    "status": FACT_STATUS_UNREADABLE,
-                    "value": None,
-                    "evidence_refs": [],
-                }],
-                "evidence": [],
-            }
-        else:
-            return {
-                "schema_version": "team-0.2",
-                "execution_status": EXECUTION_COMPLETED,
-                "facts": [{
-                    "fact_id": fact_id,
-                    "name": "batch_number",
-                    "status": FACT_STATUS_ABSENT,
-                    "value": None,
-                    "evidence_refs": [],
-                }],
-                "evidence": [],
-            }
+                "page": photo["page_index"],
+                "bbox": bbox,
+                "location": "包装照片批次号行" if bbox is not None else "包装照片",
+                "evidence_text": text,
+                "confidence": confidence,
+            })
+            result["facts"].append({
+                "key": "batch_number",
+                "status": FACT_STATUS_UNREADABLE if value is None else FACT_STATUS_OBSERVED,
+                "value": value,
+                "evidence_refs": [evidence_id],
+            })
+            if value is None:
+                continue
+            if first_observed is None:
+                first_observed = (value, evidence_id)
+            elif value != first_observed[0]:
+                result["conflicts"].append({
+                    "field": "batch_number",
+                    "left": first_observed[0],
+                    "right": value,
+                    "reason": "识别出的批次号原文不同。",
+                    "evidence_refs": [first_observed[1], evidence_id],
+                })
+    return result

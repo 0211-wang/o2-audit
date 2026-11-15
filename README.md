@@ -1,6 +1,6 @@
 # O2 商品审核官 · C 侧 R014 联调起点
 
-C 侧已实现 `build`、`infer`、官方输出校验、产物版本绑定和逐单元 trace。七组合成夹具可离线复跑。`team` 模式可以加载 A、B 的适配器，四张公开原图的验收待适配器接入后运行。
+C 侧实现 `build`、`infer`、官方输出校验、产物版本绑定和逐单元 trace。B 的 RapidOCR 已接入 C 的材料读取和证据映射。四张公开原图的 OCR 提取可单独验证。完整 `team` 审核还需要 A 的规则判定入口。
 
 ## 1. 安装与共享测试
 
@@ -16,10 +16,11 @@ python -B -m unittest discover -s tests -v
 
 Windows PowerShell 中可以执行 `py -3.11 -m venv .venv`，后续命令用 `.\.venv\Scripts\python.exe` 代替 `python`，并执行 `$env:O2_OFFICIAL_DIR = 'C:\路径\O2_AI商品审核官_资料包'`。设置该变量后运行共享测试。CLI 也接受写在子命令前的 `--official-dir`。
 
-GitHub Actions 的 **R014 offline tests** 工作流会在发往 `main` 的 PR 和 `main` 更新时运行离线组件测试。它用合成 PNG 检查 B 的读取和故障路径，并用合成夹具检查 C 的结果接口和证据映射。以下命令可在本地重复这组测试，所需文件都在仓库内。
+GitHub Actions 的 **R014 offline tests** 工作流会在发往 `main` 的 PR 和 `main` 更新时运行离线测试。用合成图片和模拟 OCR，检查 C 的材料读取、B 的结果契约与 C 的证据映射，并验证读图失败、图片损坏和 OCR 异常。以下命令可在本地重复这组测试。
 
 ```bash
 python -B -m unittest discover -s tests -p test_offline.py -v
+python -B -m unittest discover -s tests -p test_r014_contract.py -v
 ```
 
 官方 Schema 与校验器测试仍使用本节的 `O2_OFFICIAL_DIR`。四张公开原图的联调按第 3 节运行。
@@ -39,10 +40,17 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 
 | 角色 | 接入签名 | 首轮交付 |
 | --- | --- | --- |
-| B | `team_b.extract(context, read_material)` | 返回 `team-0.2` 的 BResult。用 `read_material(material_id)` 读当前材料，按 `context.materials` 回传材料 ID、源页、批次号原文和状态。遮挡时用 `unreadable` 与 `value: null`，保留证据。 |
+| B | `src.evidence.ocr_extractor:extract` | 用 C 的 `read_material(material_id)` 回调读取当前材料，返回 `team-0.2` 的 BResult，含材料 ID、源页、批次号原文和状态。 |
 | A | `team_a.judge(context, b_result, artifact)` | 返回 `team-0.2` 的 AResult。读取已校验的 `artifact["rule"]` 和 `artifact["config"]`，写 R014 的公历日期及流水号判定，引用 B 的证据 ID。 |
 
-建议先把各自模块放在 `app.py` 同层。模块名不同时，修改 `config.json` 中的 `extractor` 和 `judge`，使用 `模块:函数` 格式。配置随产物保存，模型密钥请通过各自运行环境注入。
+将 A 的模块放在 `app.py` 同层，或在 `config.json` 用 `模块:函数` 配置 `judge`。用 Python 3.11 安装 OCR 依赖后，可以先单独验证 B 与 C。此命令用原图识别，然后在测试中对照官方公开参考。
+
+```bash
+python -m pip install -r requirements-ocr.lock
+python -B test_stage3.py --official-dir "$O2_OFFICIAL_DIR"
+```
+
+RapidOCR 在本地运行。公开参考只由上述测试读取。配置随产物保存，其他模型的密钥通过运行环境注入。
 
 夹具形状为 `{name, context, b_result, a_result, expected}`。R014 在 `tests/fixtures/contracts/r014/cases.json`，通用状态在 `tests/fixtures/contracts/states.json`。正式字段及 BResult/AResult 约定参见《O2 三人团队工程规范 v1.1》的 `04_接口契约与字段映射.md`。
 

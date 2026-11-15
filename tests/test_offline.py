@@ -1,4 +1,4 @@
-"""Independent B stage-two and C contract checks using synthetic fixtures."""
+"""C contract checks using synthetic fixtures."""
 
 import json
 import unittest
@@ -13,47 +13,6 @@ from src.pipeline import StageError, _adapter_result, _official_evidence
 PROJECT = Path(__file__).resolve().parents[1]
 FIXTURES = PROJECT / "tests" / "fixtures" / "contracts"
 PNG_PATH = FIXTURES / "r014" / "assets" / "placeholder.png"
-
-
-class LegacyBExtractorTests(unittest.TestCase):
-    """Exercise the existing B reader API without a materials service or OCR."""
-
-    def setUp(self):
-        self.context = {"material_id": "synthetic_package", "page_index": 3}
-
-    def extract(self, read_result):
-        from src.evidence.ocr_extractor import extract
-
-        reader = Mock(return_value=read_result)
-        result = extract(self.context, reader)
-        reader.assert_called_once_with(self.context["material_id"])
-        self.assertEqual(result["schema_version"], "team-0.2")
-        return result
-
-    def test_valid_png_reaches_unreadable_placeholder(self):
-        result = self.extract({"success": True, "bytes": PNG_PATH.read_bytes()})
-        self.assertEqual(result["execution_status"], "completed")
-        (fact,) = result["facts"]
-        (evidence,) = result["evidence"]
-        self.assertEqual(fact["status"], "unreadable")
-        self.assertIsNone(fact["value"])
-        self.assertEqual(fact["evidence_refs"], [evidence["evidence_id"]])
-        self.assertEqual(evidence["material_id"], self.context["material_id"])
-        self.assertEqual(evidence["page"], self.context["page_index"])
-        self.assertEqual(evidence["bbox"], [0.0, 0.0, 1.0, 1.0])
-
-    def test_reader_failures_return_no_facts_or_evidence(self):
-        scenarios = {
-            "timeout": {"success": False, "error_code": "timeout", "error_msg": "timed out"},
-            "corrupt": {"success": True, "bytes": b"not a PNG"},
-        }
-        for expected_code, read_result in scenarios.items():
-            with self.subTest(error_code=expected_code):
-                result = self.extract(read_result)
-                self.assertEqual(result["execution_status"], "error")
-                self.assertEqual(result["error_code"], expected_code)
-                self.assertEqual(result["facts"], [])
-                self.assertEqual(result["evidence"], [])
 
 
 class CContractTests(unittest.TestCase):
