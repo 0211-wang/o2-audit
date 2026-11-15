@@ -1,30 +1,74 @@
 """
-OCR Extractor - 阶段 2：接真实材料读取。
-目前只做：读取 → 判断状态 → 返回 BResult。
-OCR 识别留 TODO，阶段 3 再接。
+OCR Extractor - 阶段 3：接真实 OCR，跑通 R014 闭环。
+使用 RapidOCR 本地识别。
+R014 只抽 batch_number 原始字符串，保留前导零和原始字符。
 """
 
+import os
+import re
 import uuid
-from typing import Callable, Dict, Any
+from typing import Callable, Dict, Any, Optional
+from dotenv import load_dotenv
+
 from .types import (
     FACT_STATUS_OBSERVED, FACT_STATUS_UNREADABLE, FACT_STATUS_ABSENT,
     EXECUTION_COMPLETED, EXECUTION_ERROR
 )
 from .read_material import read_material
-from .image_utils import get_image_size, is_valid_image
+from .image_utils import get_image_size, pixel_bbox_to_normalized, is_valid_image
+
+load_dotenv()
 
 
-def extract(context: Dict[str, Any], read_material_fn: Callable) -> dict:
+def _get_ocr():
+    """延迟初始化 RapidOCR。"""
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR()
+
+
+def _extract_batch_number(texts: list) -> Optional[dict]:
     """
-    真实材料读取 + 状态判断。
+    从 OCR 结果里提取 R014 batch_number。
+    格式：8位日期 + "-" + 3位流水号
     """
+    if not texts:
+        return None
+
+    pattern = r'\b(\d{8}-\d{3})\b'
+    for item in texts:
+        text = item.get("text", "").strip()
+        match = re.search(pattern, text)
+        if match:
+            return {
+                "value": match.group(1),
+                "bbox": item.get("bbox"),
+                "raw_text": text,
+            }
+
+    loose_pattern = r'\b(\d{6,8}\-\d{2,4})\b'
+    for item in texts:
+        text = item.get("text", "").strip()
+        match = re.search(loose_pattern, text)
+        if match:
+            return {
+                "value": match.group(1),
+                "bbox": item.get("bbox"),
+                "raw_text": text,
+            }
+
+    return None
+
+
+def extract(context: Dict[str, Any], read_material_fn: Callable = None) -> dict:
+    """阶段 3 主流程。"""
+    if read_material_fn is None:
+        read_material_fn = read_material
+
     material_id = context.get("material_id", "")
     page_index = context.get("page_index", 0)
 
-    # 1. 调用 read_material 读取
+    # 1. 读取材料
     read_result = read_material_fn(material_id)
-
-    # 2. 读取失败 → error
     if not read_result["success"]:
         return {
             "schema_version": "team-0.2",
@@ -37,7 +81,7 @@ def extract(context: Dict[str, Any], read_material_fn: Callable) -> dict:
 
     image_bytes = read_result["bytes"]
 
-    # 3. 文件损坏检查
+    # 2. 校验图片
     if not is_valid_image(image_bytes):
         return {
             "schema_version": "team-0.2",
@@ -48,7 +92,6 @@ def extract(context: Dict[str, Any], read_material_fn: Callable) -> dict:
             "evidence": [],
         }
 
-    # 4. 获取图片尺寸
     img_size = get_image_size(image_bytes)
     if not img_size:
         return {
@@ -60,26 +103,86 @@ def extract(context: Dict[str, Any], read_material_fn: Callable) -> dict:
             "evidence": [],
         }
 
-    # 5. 阶段 2 占位：返回 unreadable
-    #    阶段 3 接 OCR 后改为 observed / absent
+    img_width, img_height = img_size
+
+    # 3. 调 OCR
+    try:
+        ocr = _get_ocr()
+        result, _ = ocr(image_bytes)
+    except Exception as e:
+        return {
+            "schema_version": "team-0.2",
+            "execution_status": EXECUTION_ERROR,
+            "error_code": "ocr_failed",
+            "error_msg": f"OCR error: {str(e)}",
+            "facts": [],
+            "evidence": [],
+        }
+
+    # 整理格式
+    texts = []
+    if result:
+        for item in result:
+            bbox_pixels = item[0]
+            text = item[1]
+            xs = [p[0] for p in bbox_pixels]
+            ys = [p[1] for p in bbox_pixels]
+            bbox = [min(xs), min(ys), max(xs), max(ys)]
+            texts.append({"text": text, "bbox": bbox})
+
+    # 4. 提取 batch_number
+    matched = _extract_batch_number(texts)
+
     fact_id = f"fact_{uuid.uuid4().hex[:8]}"
     evidence_id = f"ev_{uuid.uuid4().hex[:8]}"
 
-    return {
-        "schema_version": "team-0.2",
-        "execution_status": EXECUTION_COMPLETED,
-        "facts": [{
-            "fact_id": fact_id,
-            "name": "contract_date",
-            "status": FACT_STATUS_UNREADABLE,
-            "value": None,
-            "evidence_refs": [evidence_id],
-        }],
-        "evidence": [{
-            "evidence_id": evidence_id,
-            "material_id": material_id,
-            "page": page_index,
-            "bbox": [0.0, 0.0, 1.0, 1.0],
-            "text": None,
-        }],
-    }
+    # 5. 构造 BResult
+    if matched:
+        bbox = matched.get("bbox")
+        norm_bbox = pixel_bbox_to_normalized(bbox, img_width, img_height) if bbox else None
+
+        return {
+            "schema_version": "team-0.2",
+            "execution_status": EXECUTION_COMPLETED,
+            "facts": [{
+                "fact_id": fact_id,
+                "name": "batch_number",
+                "status": FACT_STATUS_OBSERVED,
+                "value": matched["value"],
+                "evidence_refs": [evidence_id],
+            }],
+            "evidence": [{
+                "evidence_id": evidence_id,
+                "material_id": material_id,
+                "page": page_index,
+                "bbox": norm_bbox,
+                "text": matched.get("raw_text"),
+            }],
+        }
+    else:
+        if len(texts) == 0:
+            return {
+                "schema_version": "team-0.2",
+                "execution_status": EXECUTION_COMPLETED,
+                "facts": [{
+                    "fact_id": fact_id,
+                    "name": "batch_number",
+                    "status": FACT_STATUS_UNREADABLE,
+                    "value": None,
+                    "evidence_refs": [],
+                }],
+                "evidence": [],
+            }
+        else:
+            return {
+                "schema_version": "team-0.2",
+                "execution_status": EXECUTION_COMPLETED,
+                "facts": [{
+                    "fact_id": fact_id,
+                    "name": "batch_number",
+                    "status": FACT_STATUS_ABSENT,
+                    "value": None,
+                    "evidence_refs": [],
+                }],
+                "evidence": [],
+            }
