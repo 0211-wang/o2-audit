@@ -96,9 +96,14 @@ def check_batch_number(value) -> tuple[bool, str, str]:
     )
 
 
-def _judge_r014(context, facts_by_name, evidence_index):
+def _judge_r014(context, facts_by_name, evidence_index, missing_materials):
     facts = facts_by_name.get("batch_number") or []
     if not facts:
+        if "package_photos" in missing_materials:
+            return _decision(
+                "ambiguous", "applicable", "batch_number_not_submitted",
+                "包装照片未提交，无法核验批次号，按证据不足处理。", [],
+            )
         return _decision(
             "ambiguous", "applicable", "batch_number_unknown",
             "未收到批次号的抽取结果，无法核验格式与日期。", [],
@@ -168,6 +173,11 @@ def _facts_by_name(b_result):
     One audit unit may carry several photos, so the same fact name can appear
     more than once. Collapsing them into a dict made the verdict depend on the
     order in which materials arrived; the judge must see the whole set.
+
+    Relations are folded in as facts: B may put ``same_label`` / ``carrier`` /
+    ``tag_link_visible`` under a top-level ``relations`` object (dict of dicts)
+    or as a list of dicts carrying ``key``. The judge does not care which
+    spelling arrives, only that the semantics are the ones in the contract doc.
     """
     grouped = {}
     for fact in b_result.get("facts") or []:
@@ -176,7 +186,35 @@ def _facts_by_name(b_result):
         name = fact.get("key") or fact.get("name")
         if isinstance(name, str) and name:
             grouped.setdefault(name, []).append(fact)
+
+    relations = b_result.get("relations")
+    if isinstance(relations, dict):
+        items = [(name, relation) for name, relation in relations.items()]
+    elif isinstance(relations, list):
+        items = [
+            (relation.get("key") or relation.get("name"), relation)
+            for relation in relations if isinstance(relation, dict)
+        ]
+    else:
+        items = []
+    for name, relation in items:
+        if isinstance(name, str) and name and isinstance(relation, dict):
+            grouped.setdefault(name, []).append({
+                "key": name,
+                "status": relation.get("status"),
+                "value": relation.get("value"),
+                "evidence_refs": relation.get("evidence_refs") or [],
+            })
     return grouped
+
+
+def _reference_id(ref):
+    """Accept both ``"ev-1"`` and ``{"evidence_id": "ev-1", "page": 1}``."""
+    if isinstance(ref, str):
+        return ref
+    if isinstance(ref, dict):
+        return ref.get("evidence_id")
+    return None
 
 
 def _evidence_refs(facts, evidence_index):
@@ -189,8 +227,9 @@ def _evidence_refs(facts, evidence_index):
     refs = set()
     for fact in facts:
         for ref in fact.get("evidence_refs") or []:
-            if isinstance(ref, str) and ref in evidence_index:
-                refs.add(ref)
+            evidence_id = _reference_id(ref)
+            if isinstance(evidence_id, str) and evidence_id in evidence_index:
+                refs.add(evidence_id)
 
     def sort_key(ref):
         item = evidence_index[ref]
@@ -274,5 +313,10 @@ def judge(context, b_result, artifact):
         for item in b_result.get("evidence") or []
         if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
     }
-    decision = handler(context, _facts_by_name(b_result), evidence_index)
+    decision = handler(
+        context,
+        _facts_by_name(b_result),
+        evidence_index,
+        b_result.get("missing_materials") or [],
+    )
     return _ar_result(unit_id, rule_id, decision)

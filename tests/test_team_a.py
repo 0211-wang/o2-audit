@@ -329,6 +329,53 @@ class MultiMaterialOrderTests(unittest.TestCase):
         self.assertEqual(["ev-1", "ev-2"], result["evidence_refs"])
 
 
+class InputShapeToleranceTests(unittest.TestCase):
+    """B may change how a BResult spells things; the judge must keep working."""
+
+    def test_evidence_refs_as_objects_are_accepted(self):
+        b_result = make_b_result(value="20240229-007")
+        b_result["facts"][0]["evidence_refs"] = [{"evidence_id": "ev-1", "page": 1}]
+        result = team_a.judge(make_context(), b_result, make_artifact())
+        self.assertEqual("pass", result["verdict"])
+        self.assertEqual(["ev-1"], result["evidence_refs"])
+
+    def test_relations_as_a_dict_do_not_break_the_judge(self):
+        b_result = make_b_result(value="20240229-007")
+        b_result["relations"] = {
+            "same_label": {"value": "true", "status": "observed", "evidence_refs": ["ev-1"]},
+            "carrier": {"value": "attached_tag", "status": "observed", "evidence_refs": ["ev-1"]},
+        }
+        result = team_a.judge(make_context(), b_result, make_artifact())
+        self.assertEqual("pass", result["verdict"])
+
+    def test_relations_as_a_list_are_folded_in(self):
+        context = make_context()
+        b_result = make_b_result(value="20240229-007")
+        b_result["relations"] = [
+            {"key": "tag_link_visible", "value": "false", "status": "observed", "evidence_refs": []},
+        ]
+        judged = team_a.judge(context, b_result, make_artifact())
+        self.assertEqual("pass", judged["verdict"])
+
+    def test_missing_package_photos_beats_a_missing_fact(self):
+        b_result = make_b_result()
+        b_result["facts"] = []
+        b_result["evidence"] = []
+        b_result["missing_materials"] = ["package_photos"]
+        result = team_a.judge(make_context(), b_result, make_artifact())
+        self.assertEqual("ambiguous", result["verdict"])
+        self.assertEqual("batch_number_not_submitted", result["reason_code"])
+
+    def test_a_relation_reusing_a_fact_name_is_merged_as_a_value(self):
+        # B should not reuse a fact name for a relation, but if it happens the
+        # judge must treat the second value as conflicting evidence, not ignore it.
+        b_result = make_b_result(value="20240229-007")
+        b_result["relations"] = {"batch_number": {"value": "20240229-01", "status": "observed"}}
+        judged = team_a.judge(make_context(), b_result, make_artifact())
+        self.assertEqual("ambiguous", judged["verdict"])
+        self.assertEqual("batch_number_conflict", judged["reason_code"])
+
+
 @unittest.skipUnless(os.environ.get("O2_OFFICIAL_DIR"), "Set O2_OFFICIAL_DIR for the published validator")
 class PublishedValidatorTests(unittest.TestCase):
     @classmethod
