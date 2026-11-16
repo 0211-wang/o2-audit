@@ -40,6 +40,23 @@ a_result = judge(context, b_result, artifact)
 - **不可读 ≠ 缺失**：`unreadable` 判 `ambiguous`；只有在"完整清晰的检查范围内确认没有该字段"时才用 `absent → reject`。
 - **未提交包装**：判 `ambiguous`，不用 `reject`（R014 原文没有把"未提交包装"写成不符合条件）。
 
+### 多张照片时的判定（顺序无关）
+
+同一任务可能带多张包装图，B 会给出多个同名 `batch_number` 事实。判定必须只看**事实集合**，不看材料顺序：
+
+| 事实集合 | 结论 | 理由 |
+|---|---|---|
+| 可读值只有一个（其余为同值、不可读或该面没有该字段） | 按该值判 pass / reject | 一张可读视图足以核验，其他视图不推翻它 |
+| 可读值有两个及以上且不同 | `ambiguous` / `batch_number_conflict` | R014 没规定冲突取舍，不得任选一份 |
+| 全部不可读 | `ambiguous` / `batch_number_unreadable` | 证据不足 |
+| 全部为"该面没有该字段" | `reject` / `batch_number_missing` | 完整检查范围内确认缺失 |
+| 有"未提交"或状态未知，且没有可读值 | `ambiguous` | 证据不足，不等于不符合 |
+
+两条工程约束：
+
+1. **不覆盖**：原先按事实名建字典，后到的同名事实会覆盖先到的，交换照片顺序即可让结论翻转；现在按名字分组保留全部事实。
+2. **输出稳定**：`evidence_refs` 去重后排序，冲突原因里的值也排序，所以同一批材料的任意排列产生**逐字节相同**的 AResult。
+
 ## 4. reason_code 词表
 
 | reason_code | 结论 | 含义 |
@@ -48,6 +65,7 @@ a_result = judge(context, b_result, artifact)
 | `batch_number_invalid_format` | reject | 位数、连字符或流水号结构不符 |
 | `batch_number_invalid_date` | reject | 8 位数字不是真实公历日期 |
 | `batch_number_missing` | reject | 完整检查范围内无该字段 |
+| `batch_number_conflict` | ambiguous | 多份材料给出不同批次号 |
 | `batch_number_unreadable` | ambiguous | 字段区域不可读 |
 | `batch_number_not_submitted` | ambiguous | 包装材料未提交 |
 | `batch_number_unknown` | ambiguous | 事实缺失或状态未知 |
@@ -74,7 +92,8 @@ a_result = judge(context, b_result, artifact)
 python -B -m unittest tests.test_team_a -v
 ```
 
-- 21 个用例全过（1 个需要 `O2_OFFICIAL_DIR`，设置后一并运行）；
+- 30 个用例全过（1 个需要 `O2_OFFICIAL_DIR`，设置后一并运行）；
+- `MultiMaterialOrderTests` 对两图、三图做全排列，断言 AResult 逐字节相同，覆盖"交换照片顺序导致 pass/reject 翻转"的回归；
 - 其中的 `PublishedValidatorTests` 用官方 `02_协议与评分/校验工具` 的 `contracts.py` + `output.schema.json` 校验由 AResult 组装出的预测，确认能过正式契约。
 
 ## 7. 后续 60 条的推进顺序

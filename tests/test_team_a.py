@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import unittest
+from itertools import permutations
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -125,9 +126,10 @@ class BatchNumberFormatTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(judge(value)["verdict"], "reject")
 
-    def test_empty_observed_value_is_not_a_pass(self):
+    def test_observed_but_blank_value_is_unreadable_not_invalid(self):
+        # An empty observation is missing information, not proven non-compliance.
         result = judge("")
-        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["verdict"], "ambiguous")
         self.assertEqual(result["reason_code"], "batch_number_unreadable")
 
 
@@ -212,6 +214,119 @@ class ContractTests(unittest.TestCase):
         result = judge(b_result=b_result)
         self.assertEqual(result["execution_status"], "error")
         self.assertEqual(result["error_code"], "b_execution_error")
+
+
+def make_multi_b_result(unit="unit-1", entries=()):
+    """Build a B result with one batch_number fact per material, in the given order."""
+    facts, evidence = [], []
+    for index, (status, value) in enumerate(entries, start=1):
+        evidence_id = "ev-%d" % index
+        facts.append({
+            "fact_id": "fact-%d" % index,
+            "name": "batch_number",
+            "status": status,
+            "value": value,
+            "evidence_refs": [evidence_id],
+        })
+        evidence.append({
+            "evidence_id": evidence_id,
+            "source": "package_image",
+            "material_id": "mat-%d" % index,
+            "page": 1,
+            "bbox": [0.1, 0.2, 0.9, 0.4],
+            "location": "包装正面",
+            "evidence_text": "批次号：%s" % (value or ""),
+            "confidence": 0.9,
+        })
+    return {
+        "schema_version": "team-0.2",
+        "unit_id": unit,
+        "execution_status": "completed",
+        "facts": facts,
+        "evidence": evidence,
+        "missing_materials": [],
+        "conflicts": [],
+        "warnings": [],
+    }
+
+
+class MultiMaterialOrderTests(unittest.TestCase):
+    """One task may carry several photos: the verdict must not depend on their order."""
+
+    def judge_entries(self, entries):
+        context = make_context()
+        return team_a.judge(context, make_multi_b_result(entries=entries), make_artifact())
+
+    def assert_order_independent(self, entries, expected_verdict, expected_code):
+        baseline = self.judge_entries(entries)
+        self.assertEqual(expected_verdict, baseline["verdict"])
+        self.assertEqual(expected_code, baseline["reason_code"])
+        serialized = json.dumps(baseline, sort_keys=True, ensure_ascii=False)
+        for permutation in permutations(entries):
+            with self.subTest(order=[value for _, value in permutation]):
+                result = self.judge_entries(list(permutation))
+                self.assertEqual(
+                    serialized, json.dumps(result, sort_keys=True, ensure_ascii=False),
+                    "verdict changed when the same photos arrived in a different order",
+                )
+
+    def test_same_value_in_two_photos_passes_in_every_order(self):
+        self.assert_order_independent(
+            [("observed", "20240229-007"), ("observed", "20240229-007")],
+            "pass", "batch_number_valid",
+        )
+
+    def test_two_different_values_are_a_conflict_in_every_order(self):
+        self.assert_order_independent(
+            [("observed", "20240229-007"), ("observed", "20240229-07")],
+            "ambiguous", "batch_number_conflict",
+        )
+
+    def test_conflict_reason_lists_values_in_a_stable_order(self):
+        result = self.judge_entries([
+            ("observed", "20240229-007"),
+            ("observed", "20230101-001"),
+        ])
+        self.assertIn("20230101-001、20240229-007", result["reason"])
+
+    def test_one_readable_view_is_enough(self):
+        self.assert_order_independent(
+            [("observed", "20240229-007"), ("unreadable", None)],
+            "pass", "batch_number_valid",
+        )
+
+    def test_absent_face_does_not_erase_an_observed_value(self):
+        self.assert_order_independent(
+            [("absent", None), ("observed", "20240229-007")],
+            "pass", "batch_number_valid",
+        )
+
+    def test_all_faces_absent_is_a_missing_field(self):
+        self.assert_order_independent(
+            [("absent", None), ("absent", None)],
+            "reject", "batch_number_missing",
+        )
+
+    def test_absent_plus_unreadable_is_ambiguous(self):
+        self.assert_order_independent(
+            [("absent", None), ("unreadable", None)],
+            "ambiguous", "batch_number_unreadable",
+        )
+
+    def test_three_photos_never_flip_the_verdict(self):
+        entries = [
+            ("observed", "20240229-007"),
+            ("observed", "20240229-007"),
+            ("unreadable", None),
+        ]
+        self.assert_order_independent(entries, "pass", "batch_number_valid")
+
+    def test_evidence_refs_stay_sorted_and_deduplicated(self):
+        b_result = make_multi_b_result(entries=[("observed", "20240229-007")] * 2)
+        b_result["facts"][0]["evidence_refs"] = ["ev-2", "ev-1"]
+        b_result["facts"][1]["evidence_refs"] = ["ev-1", "ev-missing"]
+        result = team_a.judge(make_context(), b_result, make_artifact())
+        self.assertEqual(["ev-1", "ev-2"], result["evidence_refs"])
 
 
 @unittest.skipUnless(os.environ.get("O2_OFFICIAL_DIR"), "Set O2_OFFICIAL_DIR for the published validator")

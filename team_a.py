@@ -96,30 +96,53 @@ def check_batch_number(value) -> tuple[bool, str, str]:
     )
 
 
-def _judge_r014(context, facts, evidence_ids):
-    fact = facts.get("batch_number")
-    if fact is None:
+def _judge_r014(context, facts_by_name, evidence_ids):
+    facts = facts_by_name.get("batch_number") or []
+    if not facts:
         return _decision(
             "ambiguous", "applicable", "batch_number_unknown",
             "未收到批次号的抽取结果，无法核验格式与日期。", [],
         )
 
-    refs = _evidence_refs(fact, evidence_ids)
-    status = fact.get("status")
-    if status == FACT_OBSERVED:
-        ok, code, reason = check_batch_number(fact.get("value"))
+    # The decision is a function of the fact *set*, never of material order.
+    refs = _evidence_refs(facts, evidence_ids)
+    observed = [
+        normalize_text(fact.get("value"))
+        for fact in facts
+        if fact.get("status") == FACT_OBSERVED
+    ]
+    values = sorted({value for value in observed if value})
+
+    if len(values) > 1:
+        return _decision(
+            "ambiguous", "applicable", "batch_number_conflict",
+            "同一任务的多份材料给出不同批次号（{}）；R014 未规定冲突时的取舍，"
+            "不得任选一份，按无法确定处理。".format("、".join(values)),
+            refs,
+        )
+
+    if values:
+        ok, code, reason = check_batch_number(values[0])
         return _decision("pass" if ok else "reject", "applicable", code, reason, refs)
-    if status == FACT_UNREADABLE:
+
+    if observed:
+        return _decision(
+            "ambiguous", "applicable", "batch_number_unreadable",
+            "批次号字段可见但取值为空，无法判读。", refs,
+        )
+
+    statuses = {fact.get("status") for fact in facts}
+    if FACT_UNREADABLE in statuses:
         return _decision(
             "ambiguous", "applicable", "batch_number_unreadable",
             "批次号区域不可读，不能确认日期与流水号，按证据不足处理。", refs,
         )
-    if status == FACT_ABSENT:
+    if statuses == {FACT_ABSENT}:
         return _decision(
             "reject", "applicable", "batch_number_missing",
             "完整清晰的检查范围内没有批次号字段，按字段缺失判为不符合。", refs,
         )
-    if status == FACT_NOT_SUBMITTED:
+    if FACT_NOT_SUBMITTED in statuses:
         return _decision(
             "ambiguous", "applicable", "batch_number_not_submitted",
             "包装材料未提交，无法核验批次号，按证据不足处理。", refs,
@@ -139,24 +162,35 @@ HANDLERS = {
 # contract plumbing
 # --------------------------------------------------------------------------
 
-def _fact_map(b_result):
-    """Index facts by name, accepting both the ``key`` and ``name`` spellings."""
-    facts = {}
+def _facts_by_name(b_result):
+    """Group facts by name, keeping every material's fact instead of overwriting.
+
+    One audit unit may carry several photos, so the same fact name can appear
+    more than once. Collapsing them into a dict made the verdict depend on the
+    order in which materials arrived; the judge must see the whole set.
+    """
+    grouped = {}
     for fact in b_result.get("facts") or []:
         if not isinstance(fact, dict):
             continue
         name = fact.get("key") or fact.get("name")
         if isinstance(name, str) and name:
-            facts[name] = fact
-    return facts
+            grouped.setdefault(name, []).append(fact)
+    return grouped
 
 
-def _evidence_refs(fact, evidence_ids):
-    """Keep only references that really exist in this unit's B evidence."""
-    refs = fact.get("evidence_refs") or []
-    if not isinstance(refs, list):
-        return []
-    return [ref for ref in refs if isinstance(ref, str) and ref in evidence_ids]
+def _evidence_refs(facts, evidence_ids):
+    """Keep only references that really exist in this unit's B evidence.
+
+    Sorted and de-duplicated so two orderings of the same materials produce the
+    same reference list.
+    """
+    refs = set()
+    for fact in facts:
+        for ref in fact.get("evidence_refs") or []:
+            if isinstance(ref, str) and ref in evidence_ids:
+                refs.add(ref)
+    return sorted(refs)
 
 
 def _decision(verdict, applicability, reason_code, reason, evidence_refs):
@@ -228,5 +262,5 @@ def judge(context, b_result, artifact):
         for item in b_result.get("evidence") or []
         if isinstance(item, dict)
     }
-    decision = handler(context, _fact_map(b_result), evidence_ids)
+    decision = handler(context, _facts_by_name(b_result), evidence_ids)
     return _ar_result(unit_id, rule_id, decision)
