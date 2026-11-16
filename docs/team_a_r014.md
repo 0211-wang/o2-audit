@@ -212,3 +212,83 @@ python -B -m unittest tests.test_team_a -v
 | `void_mark` | ✅ 接受（我撤回改名） |
 | `date` | ❌ 不能用，见 8.6，需拆成 `valid_from`/`valid_to`、`production_date` 等 |
 
+
+### 8.8 三条关系事实的观测标准
+
+B 只回答"看不看得见、在不在同一块"，**不判断"够不够"**。够不够是 A 的事。
+
+**`same_label`**（B001 第 2 项、R021）
+
+| 取值 | 判定 |
+|---|---|
+| `"true"` | 型号字段与材料编号字段的边框落在**同一个可辨认的标签边界**内（同一张纸、同一张贴纸、同一个印刷框） |
+| `"false"` | 两个字段各自有独立可辨认边界，即使拍在同一张照片里 |
+| `status=unreadable` | 标签边界被裁切、遮挡或与背景粘连，无法判断归属 |
+| 证据 | 至少一条覆盖标签整体边界的 evidence，加上两个字段各自的 evidence |
+
+**`carrier`**（B001 第 2 项、R022）
+
+| 取值 | 判定 |
+|---|---|
+| `"outer_package"` | 标签直接印在或贴在外包装表面 |
+| `"attached_tag"` | 标签是独立的附签/吊牌，通过连接件固定在包装或商品上 |
+| 其他载体（说明书、铭牌等） | 目前不在取值里，用 `status="unknown"` + `value=null`，**不要硬塞进两个枚举** |
+| 证据 | 一张能同时看到标签与其所依附表面的图 |
+
+**`tag_link_visible`**（B001 第 2 项、R004）
+
+| 取值 | 判定 |
+|---|---|
+| `"true"` | 同一张图里同时看得到 附签本体 + 连接件 + 被连接的包装或商品，且连接路径首尾都可追踪 |
+| `"false"` | 只有附签本体（脱离载体），或连接件可见但另一端出画 |
+| `status=unreadable` | 连接处被遮挡或模糊 |
+| 证据 | 那张图本身 |
+
+### 8.9 日期前缀：只匹配原文用词
+
+| key | 原文用词（**最长优先**匹配） | 出处 |
+|---|---|---|
+| `valid_from` | 有效起始日 | B001 第 3 项、R044 |
+| `valid_to` | 有效截止日 | 同上 |
+| `enable_date` | 启用日 | R017 |
+| `deadline_date` | 截止日 | R017 |
+| `production_date` | 生产日 / 生产日期 | R042、R058 |
+
+两个坑：
+
+1. `截止日` 是 `有效截止日` 的**子串**，正则必须最长优先，否则证书日期会被 R017 的键吃掉。
+2. 不要自扩同义词。规则口径补充说明写明"单条指定精确文字时遵守其约定，不自行扩展同义词"，`生效日期`、`到期日` 这类词没在原文出现，不要加。
+
+**归一化**：只统一分隔符（`2024年2月29日`、`2024/02/29` → `2024-02-29`），**不补全**缺失的年/月/日，不猜。格式不合法就原样发，A 判非法。
+
+### 8.10 B001 第 2 项判定矩阵（A 侧，供 B 对照取证）
+
+先决：B001 适用（`market=Q` 且 `category=桌面灯` 且 `power_mode=可充电`），否则 `not_applicable`。
+
+阈值：**3.0 → 100 mm；3.1 → 80 mm**。尺寸取 `metadata.package_longest_edge_mm`，不从图片估。
+
+| `same_label` | `carrier` | `tag_link_visible` | 与阈值 | 本条结论 |
+|---|---|---|---|---|
+| `false` | 任意 | 任意 | 任意 | `reject`（两字段不在同一标签） |
+| `unreadable` | 任意 | 任意 | 任意 | `ambiguous` |
+| `true` | `outer_package` | 任意 | 任意 | `pass`（外包装直接满足，不需要连接证据） |
+| `true` | `attached_tag` | `true` | 小于阈值 | `pass` |
+| `true` | `attached_tag` | `true` | 大于等于阈值 | `reject`（该尺寸不允许附签） |
+| `true` | `attached_tag` | `false` | 小于阈值 | `reject`（连接关系未取证） |
+| `true` | `attached_tag` | `false` | 大于等于阈值 | `reject` |
+| `true` | `attached_tag` | `unreadable` | 小于阈值 | `ambiguous` |
+| `true` | `unknown` | 任意 | 任意 | `ambiguous` |
+| `true` | 任意 | 任意 | 尺寸未知 | `ambiguous`（证据不足，`applicability` 仍是 `applicable`） |
+
+优先级：先 `same_label`，再载体，再连接，最后尺寸；尺寸未知不推翻已能确定的 `reject`（与总则的"已证实不满足优先"一致）。
+
+### 8.11 分工：谁负责什么
+
+| 环节 | 负责 | 说明 |
+|---|---|---|
+| 发事实 | B | 按 8.1 的 key、8.8 的观测标准、8.9 的前缀，输出 `status` + `value` + `evidence`（含 bbox/confidence） |
+| 登记 | A | 把新 key 加进 8.1 表，并在 `team_a.py` 加 handler |
+| 判定 | A | 阈值、优先级、版本差异、`ambiguous` / `not_applicable` 的区分 |
+| 不需要 B 做 | — | 判断"够不够"、比较结论（`number_match` 等）、按版本改阈值 |
+
+所以 B 不用等 handler 写完才发事实：key 和语义定了就可以先抽。目前只有 R014 有 handler，B001 的 handler 会在我写 B001 时加。
