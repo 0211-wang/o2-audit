@@ -122,40 +122,60 @@ python -B -m unittest tests.test_team_a -v
 - **关系** → 用 `fact` 表达。布尔命题用 `"true"` / `"false"`，`evidence_refs` 同时指向关系两端的 evidence，语义由 A 按规则解释。
 - **命名**：snake_case、单数、不带规则号；同一含义只用一个名字。
 
-已规划的 fact 词汇（新增名字先在此登记，再由 A 加 handler）：
+已登记的 fact 词汇（新增名字先在此登记，再由 A 加 handler）：
 
-| fact key | 取值 | 语义 | 用于 |
+| 类别 | key | 取值 | 语义 |
 |---|---|---|---|
-| `batch_number` | `YYYYMMDD-NNN` 原文 | 包装上印的批次号 | R014 |
-| `model_field` | 字符串 | 标为"型号"的字段值 | B001、R007 |
-| `material_number` | 字符串 | 标为"材料编号"的字段值 | B001、R013、R049 |
-| `same_label` | `"true"` / `"false"` | 型号与材料编号落在**同一张**有可辨认边界的标签内 | B001 第 2 项、R021 |
-| `carrier` | `"outer_package"` / `"attached_tag"` | 承载被核验字段的载体 | B001 第 2 项、R022 |
-| `tag_link_visible` | `"true"` / `"false"` | 同一张图里同时可见附签、连接件与被连接的包装或商品 | B001 第 2 项、R004 |
-| `void_marked` | `"true"` / `"false"` | 该标签/文件有清晰可辨的作废标记 | B001 第 5 项、R046 |
-| `supplement_same_field` | `"true"` / `"false"` | 补图与主图是同一目标字段 | R005 |
-| `certificate_no` / `valid_from` / `valid_to` / `covered_models` | 字符串 | 证明文件字段 | B001 第 3–4 项、R043–R045 |
+| 字段 | `batch_number` | `YYYYMMDD-NNN` 原文 | 包装上印的批次号 |
+| 字段 | `model` | 字符串 | 包装上标为"型号"的字段原文值（R007/R010 用） |
+| 字段 | `model_compatible` | 字符串 | "兼容型号"栏的原文值，一项一条 |
+| 字段 | `old_model` | 字符串 | 包装上标注的旧型号/原型号（R011） |
+| 字段 | `material_number` | 字符串 | 标为"材料编号"的字段值 |
+| 字段 | `certificate_no` | 字符串 | 证明文件上的"材料编号" |
+| 字段 | `valid_from` / `valid_to` | `YYYY-MM-DD` 原文 | 证明文件有效期起止 |
+| 字段 | `covered_models` | 字符串 | 证明文件"覆盖型号"，一项一条 |
+| 字段 | `document_version` | 字符串 | 证明文件"版本"（R047） |
+| 字段 | `contact_party` | 字符串 | 证明文件上的联系方名称（R054） |
+| 字段 | `production_date` | `YYYY-MM-DD` 原文 | 生产日（R042/R058） |
+| 字段 | `enable_date` / `deadline_date` | `YYYY-MM-DD` 原文 | 标签上的启用日/截止日（R017） |
+| 文本 | `text_block` | 字符串 | 识别到的一行原文，一行一条，带 bbox 证据 |
+| 视觉 | `marker` | `circle_open` / `circle_filled` / `triangle_outline` / `triangle_dot` / `square` / `star` | 识别到的图形标记，一个一条，带 bbox 证据 |
+| 关系 | `same_label` | `"true"` / `"false"` | 型号与材料编号落在**同一张**有可辨认边界的标签内 |
+| 关系 | `carrier` | `"outer_package"` / `"attached_tag"` | 承载被核验字段的载体 |
+| 关系 | `tag_link_visible` | `"true"` / `"false"` | 同一张图里同时可见附签、连接件与被连接的包装或商品 |
+| 关系 | `field_occluded` | `"true"` / `"false"` | 目标字段被可见遮挡物覆盖（R005） |
+| 关系 | `supplement_same_field` | `"true"` / `"false"` | 补图与主图是同一目标字段（R005） |
+| 状态 | `void_mark` | `"true"` / `"false"` | 该标签/文件有清晰可辨的作废标记 |
 
 **不进这张表的**：`number_match`、`model_match`、`expiry_ok` 这类"比较结论"。它们是 A 按规则算出来的，B 只交原文与事实，A 负责比。B 如果输出了它们，A 会忽略。
 
+**不要为每条规则造 key**：60 条规则如果一条一个 key，最后会有上百个名字，而且等于要求 B 先理解规则。只用下面四类原语，新规则来了用同样的原语表达：
+
+| 原语 | 形态 | 例子 |
+|---|---|---|
+| 字段 | 一条 fact，value 是原文 | `batch_number`、`certificate_no`、`material_number` |
+| 文本 | 每行一条 `text_block` | 警示语、说明步骤、双语字段 |
+| 视觉 | 每个图形一条 `marker`，附 bbox 证据 | 空心圆、三角点、星标 |
+| 关系 | 一条布尔 fact，`evidence_refs` 指向两端 | `same_label`、`tag_link_visible`、`field_occluded` |
+
 ### 8.5 命名与取值约定
 
-1. **布尔 fact 用命题式名字**，读出来是一句话：`same_label`、`tag_link_visible`、`void_marked`。
-   - 不建议 `label_on_package`：它把"载体"和"贴在哪"混在一起，true 指什么不明确；载体改用枚举 `carrier`。
-   - 不建议 `tag_attached`：附签"贴着"不等于"连接关系可见"，后者才是 R004/B001 要的，所以用 `tag_link_visible`。
+1. **命名只要求三件事**：唯一、可判真假、不含糊。命题式（`same_label`）和名词式（`void_mark`）都接受，但同一个概念只能有一个名字。
+   - 拒绝 `label_on_package`：它把"载体"和"贴在哪"混在一起，true 指什么不明确；载体改用枚举 `carrier`。
+   - 拒绝 `tag_attached`：附签"贴着"不等于"连接关系可见"，后者才是 R004/B001 要的，所以用 `tag_link_visible`。
 2. **value 统一为字符串**：布尔 `"true"` / `"false"`，枚举用表里的小写字面量，数值用十进制字符串（保留前导零也照原样）。
 3. **不造 `"unknown"` 这个值**：判不了就用 `status` 表达 —— 读不清 `unreadable`、材料没交 `not_submitted`、拿不到 `unknown`，此时 `value` 一律 `null`。
 4. **一条 fact 只表达一个判断**；多条 `evidence_refs` 表示"这个判断由这几处对象共同支持"，不能把两个判断塞进一条。
-5. `same_label` 若一个单元里有多组候选标签，按**每一组**各发一条（`value` 相同时也要分开发，否则丢失对应关系），C 的 `_adapter_result` 只要求 `facts` 是数组，允许多条同名。
+5. **允许同名多条 fact**：`text_block` 每行一条、`marker` 每个一条、`same_label` 每组标签一条。C 的 `_adapter_result` 只要求 `facts` 是数组，不会因此报错；A 按集合处理，不依赖顺序。
 
 
 ### 8.2 作废标记：R014 不用，但请照常输出
 
-- 名字统一为 `void_marked`（原表里的 `void_mark` 已改名，避免"字段名 = 对象、值 = 是否存在"这种混用；如果已经写成 `void_mark` 告诉我，以本节为准改一次，不要两套并存）。
+- 名字沿用 `void_mark`（我先前在 8.1 里改成 `void_marked`，但你已经写了 `void_mark` —— 改名收益小于沟通成本，且这个词没有歧义，**以 `void_mark` 为准**，`void_marked` 作废）。
 - 取值只有 `"true"` / `"false"`；标记模糊到看不清时用 `status="unreadable"` + `value=null`，**不要**写 `"unknown"`。
-- R014 原文没有作废条款，所以 A 在 R014 里**不消费** `void_marked`：即使标签标了作废，仍按可见字段判，多值仍按冲突处理。
+- R014 原文没有作废条款，所以 A 在 R014 里**不消费** `void_mark`：即使标签标了作废，仍按可见字段判，多值仍按冲突处理。
 - 但请 B **不要在抽取层过滤**掉作废标签/作废文件：B001 第 5 项和 R046 需要它，过滤掉 A 就没法判。
-- 建议作为独立 fact 输出，不改变 `batch_number` 的值。
+- 作为独立 fact 输出，不改变 `batch_number` 的值。
 
 ### 8.3 版本隔离：extractor 不做版本判断
 
@@ -169,4 +189,26 @@ python -B -m unittest tests.test_team_a -v
 2. 对应 evidence 的 `material_id` + `page` 必须出现在输入的 `materials` 里；
 3. `evidence_text` 不要为空：它参与排序，为空不会崩，但同页同框的多条证据会退化成按 id 排，可能重新引入顺序依赖。
 - A 会去重、丢弃悬空引用，并按 `material_id → page → text → bbox` 排序输出。
+
+### 8.6 `date` 这个 key 不能用（阶段 4 的唯一阻塞项）
+
+`date` 没有说明是**哪一个**日期，A 无法判断该拿它比什么。按用途拆开：
+
+| 你原本想表达的 | 应该用的 key |
+|---|---|
+| 批次号里的日期（R014） | 不用单独给，A 从 `batch_number` 解析 |
+| 证明文件有效期起止 | `valid_from` / `valid_to` |
+| 生产日（R042 / R058） | `production_date` |
+| 标签上的启用日/截止日（R017） | `enable_date` / `deadline_date` |
+
+如果 `date` 指的是别的东西（比如签发日 `issue_date`），说一句是哪个，我再登记。**在拆开之前，A 不会消费 `date`。**
+
+### 8.7 阶段 4 的四个 key 登记结果
+
+| B 提交的名字 | 结论 |
+|---|---|
+| `model` | ✅ 接受，定义为"包装上标为『型号』的字段原文值"；兼容型号另发 `model_compatible`，旧型号发 `old_model` |
+| `material_number` | ✅ 接受，与 8.1 一致 |
+| `void_mark` | ✅ 接受（我撤回改名） |
+| `date` | ❌ 不能用，见 8.6，需拆成 `valid_from`/`valid_to`、`production_date` 等 |
 
