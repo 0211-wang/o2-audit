@@ -52,6 +52,8 @@ python -B test_stage3.py --official-dir "$O2_OFFICIAL_DIR"
 
 RapidOCR 在本地运行。公开参考只由上述测试读取。配置随产物保存，其他模型的密钥通过运行环境注入。
 
+阶段 4 的多字段抽取原型位于 `src/evidence/ocr_stage4.py`。用 `python -B test_stage4_facts.py -v` 验证原型的字段和证据引用。R014 运行入口为 `src.evidence.ocr_extractor:extract`。
+
 夹具形状为 `{name, context, b_result, a_result, expected}`。R014 在 `tests/fixtures/contracts/r014/cases.json`，通用状态在 `tests/fixtures/contracts/states.json`。正式字段及 BResult/AResult 约定参见《O2 三人团队工程规范 v1.1》的 `04_接口契约与字段映射.md`。
 
 ```bash
