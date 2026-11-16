@@ -1,6 +1,5 @@
-
 # -*- coding: utf-8 -*-
-"""阶段4+5：扩展 facts 抽取 + evidence 输出（按 team-0.2 合约）"""
+"""阶段4+5+6：facts 抽取 + 关系抽取 + 证据链整合输出（按 team-0.2 合约）"""
 
 from __future__ import annotations
 
@@ -175,7 +174,7 @@ class OCRExtractor:
                     return {"key": "void_mark", "value": "true", "status": "observed"}
         return {"key": "void_mark", "value": "false", "status": "observed"}
 
-    # ---- 日期类：通用 + 5个独立方法（修复：补上这5个） ----
+    # ---- 日期类 ----
 
     def _extract_date_by_key(self, texts: list[str], key: str) -> Optional[dict]:
         kw_patterns = None
@@ -218,7 +217,7 @@ class OCRExtractor:
     def _extract_production_date(self, texts: list[str]) -> Optional[dict]:
         return self._extract_date_by_key(texts, "production_date")
 
-    # ---- P1: 关系事实抽取 ----
+    # ---- P1: 关系事实抽取（返回独立 dict，不含 key 前缀） ----
 
     def _extract_same_label(self, texts, ocr_items, img_size, make_evidence_fn) -> dict:
         model_val = None
@@ -249,7 +248,7 @@ class OCRExtractor:
             ev_refs.append(make_evidence_fn(texts[mat_idx], mat_idx))
 
         if model_idx is None or mat_idx is None:
-            return {"key": "same_label", "value": None, "status": "unreadable", "evidence_refs": ev_refs}
+            return {"value": None, "status": "unreadable", "evidence_refs": ev_refs}
 
         if img_size and img_size[0] > 0 and img_size[1] > 0:
             model_bbox = _normalize_bbox(ocr_items[model_idx].get("bbox"), *img_size)
@@ -258,55 +257,47 @@ class OCRExtractor:
                 iou = _bbox_iou(model_bbox, mat_bbox)
                 dist = _bbox_distance(model_bbox, mat_bbox)
                 if iou > 0 or dist < 0.15:
-                    return {"key": "same_label", "value": "true", "status": "observed", "evidence_refs": ev_refs}
+                    return {"value": "true", "status": "observed", "evidence_refs": ev_refs}
 
         if abs(model_idx - mat_idx) <= 2:
-            return {"key": "same_label", "value": "true", "status": "observed", "evidence_refs": ev_refs}
+            return {"value": "true", "status": "observed", "evidence_refs": ev_refs}
 
-        return {"key": "same_label", "value": "false", "status": "observed", "evidence_refs": ev_refs}
+        return {"value": "false", "status": "observed", "evidence_refs": ev_refs}
 
     def _extract_carrier(self, texts, ocr_items, img_size, make_evidence_fn) -> dict:
         full_text = "\n".join(texts)
         ev_refs = []
-        found_idx = None
         has_outer = any(kw in full_text for kw in _CARRIER_OUTER_KW)
         has_tag = any(kw in full_text for kw in _CARRIER_TAG_KW)
 
         for i, t in enumerate(texts):
             if any(kw in t for kw in _CARRIER_OUTER_KW + _CARRIER_TAG_KW):
-                found_idx = i
+                ev_refs.append(make_evidence_fn(t, i))
                 break
 
-        if found_idx is not None:
-            ev_refs.append(make_evidence_fn(texts[found_idx], found_idx))
-
         if has_tag and not has_outer:
-            return {"key": "carrier", "value": "attached_tag", "status": "observed", "evidence_refs": ev_refs}
+            return {"value": "attached_tag", "status": "observed", "evidence_refs": ev_refs}
         elif has_outer:
-            return {"key": "carrier", "value": "outer_package", "status": "observed", "evidence_refs": ev_refs}
+            return {"value": "outer_package", "status": "observed", "evidence_refs": ev_refs}
         else:
-            return {"key": "carrier", "value": None, "status": "unknown", "evidence_refs": ev_refs}
+            return {"value": None, "status": "unknown", "evidence_refs": ev_refs}
 
-    def _extract_tag_link_visible(self, texts, ocr_items, img_size, carrier_result, make_evidence_fn) -> dict:
+    def _extract_tag_link_visible(self, texts, ocr_items, img_size, carrier_value, make_evidence_fn) -> dict:
         ev_refs = []
-        found_idx = None
         has_link_kw = False
         for i, t in enumerate(texts):
             if any(kw in t for kw in _LINK_KW):
                 has_link_kw = True
-                found_idx = i
+                ev_refs.append(make_evidence_fn(t, i))
                 break
 
-        if found_idx is not None:
-            ev_refs.append(make_evidence_fn(texts[found_idx], found_idx))
-
-        if carrier_result.get("value") != "attached_tag":
-            return {"key": "tag_link_visible", "value": "false", "status": "observed", "evidence_refs": ev_refs}
+        if carrier_value != "attached_tag":
+            return {"value": "false", "status": "observed", "evidence_refs": ev_refs}
 
         if has_link_kw:
-            return {"key": "tag_link_visible", "value": "true", "status": "observed", "evidence_refs": ev_refs}
+            return {"value": "true", "status": "observed", "evidence_refs": ev_refs}
         else:
-            return {"key": "tag_link_visible", "value": "false", "status": "observed", "evidence_refs": ev_refs}
+            return {"value": "false", "status": "observed", "evidence_refs": ev_refs}
 
     # ---- 主入口 ----
 
@@ -317,7 +308,8 @@ class OCRExtractor:
             return {
                 "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "error",
                 "facts": [{"key": "batch_number", "value": None, "status": "error", "evidence_refs": [evidence_id]}],
-                "evidence": [], "missing_materials": [], "conflicts": [], "warnings": [],
+                "evidence": [], "relations": {},
+                "missing_materials": [], "conflicts": [], "warnings": [],
                 "error_code": None, "error_message": str(e),
             }
 
@@ -328,7 +320,8 @@ class OCRExtractor:
             return {
                 "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "completed",
                 "facts": [{"key": "batch_number", "value": None, "status": "unreadable", "evidence_refs": [evidence_id]}],
-                "evidence": [], "missing_materials": [], "conflicts": [], "warnings": [],
+                "evidence": [], "relations": {},
+                "missing_materials": [], "conflicts": [], "warnings": [],
                 "error_code": None, "error_message": None,
             }
 
@@ -407,16 +400,36 @@ class OCRExtractor:
             else:
                 facts.append({"key": key_name, "value": None, "status": "absent", "evidence_refs": []})
 
-        # P1: 关系事实
-        facts.append(self._extract_same_label(texts, ocr_items, img_size, make_evidence))
+        # ---- P1: 关系事实 → 独立 relations 字段 ----
+        same_label_result = self._extract_same_label(texts, ocr_items, img_size, make_evidence)
         carrier_result = self._extract_carrier(texts, ocr_items, img_size, make_evidence)
-        facts.append(carrier_result)
-        facts.append(self._extract_tag_link_visible(texts, ocr_items, img_size, carrier_result, make_evidence))
+        tag_link_result = self._extract_tag_link_visible(
+            texts, ocr_items, img_size, carrier_result["value"], make_evidence
+        )
+
+        relations = {
+            "same_label": {
+                "value": same_label_result["value"],
+                "status": same_label_result["status"],
+                "evidence_refs": same_label_result["evidence_refs"],
+            },
+            "carrier": {
+                "value": carrier_result["value"],
+                "status": carrier_result["status"],
+                "evidence_refs": carrier_result["evidence_refs"],
+            },
+            "tag_link_visible": {
+                "value": tag_link_result["value"],
+                "status": tag_link_result["status"],
+                "evidence_refs": tag_link_result["evidence_refs"],
+            },
+        }
 
         return {
             "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "completed",
-            "facts": facts, "evidence": evidence_list, "missing_materials": [],
-            "conflicts": [], "warnings": [], "error_code": None, "error_message": None,
+            "facts": facts, "evidence": evidence_list, "relations": relations,
+            "missing_materials": [], "conflicts": [], "warnings": [],
+            "error_code": None, "error_message": None,
         }
 
     # ---- 单元级抽取 ----
@@ -424,6 +437,7 @@ class OCRExtractor:
     def extract_unit(self, images: list[dict], unit_id: str = "") -> dict:
         all_facts = []
         all_evidence = []
+        all_relations = []
 
         for img in images:
             result = self.extract(
@@ -435,6 +449,7 @@ class OCRExtractor:
             )
             all_facts.extend(result.get("facts", []))
             all_evidence.extend(result.get("evidence", []))
+            all_relations.append(result.get("relations", {}))
 
         conflicts = []
         value_groups: dict[str, dict] = {}
@@ -457,10 +472,18 @@ class OCRExtractor:
                     "evidence_refs": groups[left_val] + groups[right_val],
                 })
 
+        # 合并 relations（多图时取第一个非空的）
+        merged_relations = {}
+        for rel in all_relations:
+            for k, v in rel.items():
+                if k not in merged_relations and v.get("value") is not None:
+                    merged_relations[k] = v
+
         return {
             "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "completed",
-            "facts": all_facts, "evidence": all_evidence, "missing_materials": [],
-            "conflicts": conflicts, "warnings": [], "error_code": None, "error_message": None,
+            "facts": all_facts, "evidence": all_evidence, "relations": merged_relations,
+            "missing_materials": [], "conflicts": conflicts, "warnings": [],
+            "error_code": None, "error_message": None,
         }
 
     # ---- C pipeline 适配入口 ----
@@ -476,11 +499,13 @@ class OCRExtractor:
             return {
                 "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "completed",
                 "facts": [{"key": "batch_number", "value": None, "status": "not_submitted", "evidence_refs": []}],
-                "evidence": [], "missing_materials": ["label"], "conflicts": [], "warnings": [],
+                "evidence": [], "relations": {},
+                "missing_materials": ["label"], "conflicts": [], "warnings": [],
                 "error_code": None, "error_message": None,
             }
 
         all_facts, all_evidence, all_conflicts = [], [], []
+        all_relations = []
 
         for mat in image_materials:
             material_id = mat.get("material_id", "unknown")
@@ -490,7 +515,8 @@ class OCRExtractor:
             except Exception as e:
                 return {
                     "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "error",
-                    "facts": [], "evidence": [], "missing_materials": [], "conflicts": [],
+                    "facts": [], "evidence": [], "relations": {},
+                    "missing_materials": [], "conflicts": [],
                     "warnings": [], "error_code": "material_read_failed",
                     "error_message": f"无法读取材料 {material_id}: {str(e)}",
                 }
@@ -498,7 +524,8 @@ class OCRExtractor:
             if not isinstance(image_bytes, bytes):
                 return {
                     "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "error",
-                    "facts": [], "evidence": [], "missing_materials": [], "conflicts": [],
+                    "facts": [], "evidence": [], "relations": {},
+                    "missing_materials": [], "conflicts": [],
                     "warnings": [], "error_code": "material_read_failed",
                     "error_message": f"材料读取器未返回字节: {material_id}",
                 }
@@ -516,16 +543,25 @@ class OCRExtractor:
                 all_facts.extend(result.get("facts", []))
                 all_evidence.extend(result.get("evidence", []))
                 all_conflicts.extend(result.get("conflicts", []))
+                all_relations.append(result.get("relations", {}))
             finally:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
 
+        # 合并 relations
+        merged_relations = {}
+        for rel in all_relations:
+            for k, v in rel.items():
+                if k not in merged_relations and v.get("value") is not None:
+                    merged_relations[k] = v
+
         return {
             "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "completed",
-            "facts": all_facts, "evidence": all_evidence, "missing_materials": [],
-            "conflicts": all_conflicts, "warnings": [], "error_code": None, "error_message": None,
+            "facts": all_facts, "evidence": all_evidence, "relations": merged_relations,
+            "missing_materials": [], "conflicts": all_conflicts, "warnings": [],
+            "error_code": None, "error_message": None,
         }
 
 
@@ -538,176 +574,3 @@ def extract(image_path: str, evidence_id: str = "ev_001") -> dict:
     if _extractor_singleton is None:
         _extractor_singleton = OCRExtractor()
     return _extractor_singleton.extract(image_path, evidence_id=evidence_id)
-=======
-"""Read R014 package photos through the C adapter and extract batch numbers."""
-
-import re
-from collections.abc import Callable
-from functools import lru_cache
-from numbers import Real
-
-from .image_utils import get_image_size, pixel_bbox_to_normalized
-from .types import (
-    EXECUTION_COMPLETED,
-    EXECUTION_ERROR,
-    FACT_STATUS_NOT_SUBMITTED,
-    FACT_STATUS_OBSERVED,
-    FACT_STATUS_UNREADABLE,
-)
-
-
-_BATCH_LINE = re.compile(
-    r"^\s*(?:批\s*次\s*号|batch(?:\s+(?:number\b|no\b\.?))?\b)"
-    r"\s*[:：]?\s*(?P<value>.*)$",
-    re.IGNORECASE,
-)
-_UNREADABLE = "未从该包装照片中读出批次号。"
-
-
-@lru_cache(maxsize=1)
-def _get_ocr():
-    from rapidocr_onnxruntime import RapidOCR
-
-    return RapidOCR()
-
-
-def _result(unit_id: str, status: str = EXECUTION_COMPLETED) -> dict:
-    return {
-        "schema_version": "team-0.2",
-        "unit_id": unit_id,
-        "execution_status": status,
-        "facts": [],
-        "evidence": [],
-        "missing_materials": [],
-        "conflicts": [],
-        "warnings": [],
-    }
-
-
-def _error(unit_id: str, code: str, message: str) -> dict:
-    return {
-        **_result(unit_id, EXECUTION_ERROR),
-        "error_code": code,
-        "error_message": message,
-    }
-
-
-def _bounding_box(polygon, width: int, height: int) -> list[float] | None:
-    if not isinstance(polygon, (list, tuple)) or len(polygon) != 4:
-        return None
-    if any(
-        not isinstance(point, (list, tuple)) or len(point) != 2
-        or not all(isinstance(coord, Real) and not isinstance(coord, bool) for coord in point)
-        for point in polygon
-    ):
-        return None
-    if any(not (0 <= x <= width and 0 <= y <= height) for x, y in polygon):
-        return None
-    xs, ys = zip(*polygon)
-    bbox = pixel_bbox_to_normalized([min(xs), min(ys), max(xs), max(ys)], width, height)
-    if bbox[0] < bbox[2] and bbox[1] < bbox[3]:
-        return bbox
-    return None
-
-
-def _observations(lines, width: int, height: int) -> list[tuple]:
-    if lines is None:
-        return []
-    if not isinstance(lines, (list, tuple)):
-        raise ValueError("OCR lines must be a sequence")
-
-    observations = []
-    for line in lines:
-        if not isinstance(line, (list, tuple)) or len(line) != 3 or not isinstance(line[1], str):
-            raise ValueError("Invalid OCR line")
-        polygon, text, score = line
-        match = _BATCH_LINE.match(text)
-        if match is None:
-            continue
-        value = match["value"] or None
-        confidence = None
-        if isinstance(score, Real) and not isinstance(score, bool) and 0 <= score <= 1:
-            confidence = float(score)
-        observations.append((value, text if value is not None else _UNREADABLE,
-                             _bounding_box(polygon, width, height), confidence))
-    return observations
-
-
-def extract(
-    context: dict,
-    read_material: Callable[[str], bytes],
-    *,
-    ocr: Callable[[bytes], tuple] | None = None,
-) -> dict:
-    """Return OCR observations for the current audit unit, without deciding the rule."""
-    unit_id = context["audit_unit_id"]
-    photos = [material for material in context["materials"] if material["role"] == "package_photos"]
-    result = _result(unit_id)
-    if not photos:
-        result["missing_materials"].append("package_photos")
-        result["facts"].append({
-            "key": "batch_number",
-            "status": FACT_STATUS_NOT_SUBMITTED,
-            "value": None,
-            "evidence_refs": [],
-        })
-        return result
-
-    first_observed = None
-    for photo in photos:
-        material_id = photo["material_id"]
-        try:
-            image_bytes = read_material(material_id)
-        except Exception:
-            return _error(unit_id, "material_read_failed", "无法读取已提交的包装照片。")
-        if not isinstance(image_bytes, bytes):
-            return _error(unit_id, "material_read_failed", "材料读取器未返回图像字节。")
-        size = get_image_size(image_bytes)
-        if size is None:
-            return _error(unit_id, "corrupt_image", "包装照片无法完整解码为 PNG 或 JPEG。")
-
-        try:
-            if ocr is None:
-                ocr = _get_ocr()
-        except ImportError:
-            return _error(unit_id, "ocr_not_configured", "当前环境未安装或无法导入批次号识别器。")
-        except Exception:
-            return _error(unit_id, "ocr_failed", "无法初始化批次号识别器。")
-        try:
-            lines, _ = ocr(image_bytes)
-            observations = _observations(lines, *size)
-        except Exception:
-            return _error(unit_id, "ocr_failed", "批次号识别失败或返回了无效结果。")
-
-        for value, text, bbox, confidence in observations or [(None, _UNREADABLE, None, None)]:
-            evidence_id = f"batch_number_{len(result['evidence']) + 1}"
-            result["evidence"].append({
-                "evidence_id": evidence_id,
-                "source": "package_image",
-                "material_id": material_id,
-                "page": photo["page_index"],
-                "bbox": bbox,
-                "location": "包装照片批次号行" if bbox is not None else "包装照片",
-                "evidence_text": text,
-                "confidence": confidence,
-            })
-            result["facts"].append({
-                "key": "batch_number",
-                "status": FACT_STATUS_UNREADABLE if value is None else FACT_STATUS_OBSERVED,
-                "value": value,
-                "evidence_refs": [evidence_id],
-            })
-            if value is None:
-                continue
-            if first_observed is None:
-                first_observed = (value, evidence_id)
-            elif value != first_observed[0]:
-                result["conflicts"].append({
-                    "field": "batch_number",
-                    "left": first_observed[0],
-                    "right": value,
-                    "reason": "识别出的批次号原文不同。",
-                    "evidence_refs": [first_observed[1], evidence_id],
-                })
-    return result
-
