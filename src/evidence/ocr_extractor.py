@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""阶段4+5+6：facts 抽取 + 关系抽取 + 证据链整合输出（按 team-0.2 合约）"""
+"""阶段4+5+6+7：facts 抽取 + 关系抽取 + 证据链整合 + pipeline adapter（按 team-0.2 合约）"""
 
 from __future__ import annotations
 
 import os
 import re
 import tempfile
-from typing import Optional
+import uuid
+from typing import Callable, Dict, Any, List, Optional
 
 from rapidocr_onnxruntime import RapidOCR
 from PIL import Image as PILImage
@@ -217,7 +218,7 @@ class OCRExtractor:
     def _extract_production_date(self, texts: list[str]) -> Optional[dict]:
         return self._extract_date_by_key(texts, "production_date")
 
-    # ---- P1: 关系事实抽取（返回独立 dict，不含 key 前缀） ----
+    # ---- P1: 关系事实抽取 ----
 
     def _extract_same_label(self, texts, ocr_items, img_size, make_evidence_fn) -> dict:
         model_val = None
@@ -472,7 +473,6 @@ class OCRExtractor:
                     "evidence_refs": groups[left_val] + groups[right_val],
                 })
 
-        # 合并 relations（多图时取第一个非空的）
         merged_relations = {}
         for rel in all_relations:
             for k, v in rel.items():
@@ -550,26 +550,228 @@ class OCRExtractor:
                 except OSError:
                     pass
 
-        # 合并 relations
-        merged_relations = {}
-        for rel in all_relations:
-            for k, v in rel.items():
-                if k not in merged_relations and v.get("value") is not None:
-                    merged_relations[k] = v
+        # 合并 facts（按 A 的口径）
+        merged_facts = _merge_facts(all_facts)
+
+        # 综合计算 relations（基于全部图）
+        merged_relations = _compute_relations(all_relations)
+
+        # 检测 conflicts
+        conflicts = _detect_conflicts(merged_facts, all_facts)
 
         return {
             "schema_version": "team-0.2", "unit_id": unit_id, "execution_status": "completed",
-            "facts": all_facts, "evidence": all_evidence, "relations": merged_relations,
-            "missing_materials": [], "conflicts": all_conflicts, "warnings": [],
+            "facts": merged_facts, "evidence": all_evidence, "relations": merged_relations,
+            "missing_materials": [], "conflicts": conflicts, "warnings": [],
             "error_code": None, "error_message": None,
         }
+
+
+# ==================== 模块级 adapter（供 AuditPipeline 调用）====================
+
+def _get_required_roles(scenario: str) -> list[str]:
+    """按场景返回必需的材料 role 列表"""
+    defaults = ["label"]
+    return defaults
+
+
+def _merge_facts(all_facts: List[dict]) -> List[dict]:
+    """
+    合并 facts：按 key 分组
+
+    - 同 key 多个 observed 且值相同 → 合并 evidence_refs，保留一条
+    - 同 key 多个 observed 且值不同 → 全部保留（A 侧冲突检测吃这个）
+    - unreadable / absent / not_submitted / unknown → 按事实集合保留
+    - 绝对禁止后到覆盖先到
+    """
+    groups: Dict[str, List[dict]] = {}
+
+    for fact in all_facts:
+        key = fact.get("key", "")
+        if key not in groups:
+            groups[key] = []
+        groups[key].append(fact)
+
+    merged = []
+
+    for key, fact_list in groups.items():
+        observed = [f for f in fact_list if f.get("status") == "observed"]
+        non_observed = [f for f in fact_list if f.get("status") != "observed"]
+
+        if observed:
+            value_groups: Dict[str, List[dict]] = {}
+            for f in observed:
+                v = str(f.get("value", ""))
+                if v not in value_groups:
+                    value_groups[v] = []
+                value_groups[v].append(f)
+
+            if len(value_groups) == 1:
+                # 所有 observed 值相同 → 合并 evidence_refs
+                combined_refs = []
+                for f in observed:
+                    for ref in f.get("evidence_refs", []):
+                        if ref not in combined_refs:
+                            combined_refs.append(ref)
+
+                merged.append({
+                    "key": key,
+                    "value": observed[0].get("value"),
+                    "status": "observed",
+                    "evidence_refs": combined_refs,
+                })
+            else:
+                # 值不同 → 全部保留，标记 conflict_candidate
+                for f in observed:
+                    merged.append({
+                        "key": key,
+                        "value": f.get("value"),
+                        "status": "observed",
+                        "evidence_refs": f.get("evidence_refs", []),
+                        "_conflict_candidate": True,
+                    })
+
+        # 非 observed 的全部保留
+        for f in non_observed:
+            merged.append({
+                "key": key,
+                "value": f.get("value"),
+                "status": f.get("status", "unknown"),
+                "evidence_refs": f.get("evidence_refs", []),
+            })
+
+    return merged
+
+
+def _compute_relations(all_relations: List[dict]) -> dict:
+    """
+    综合计算 relations，基于全部图的输出。
+
+    - same_label: 任何一张图返回 true → 整体 true
+    - carrier: 取首个非空值
+    - tag_link_visible: 任何一张图返回 false → 整体 false，否则 true
+    """
+    result = {
+        "same_label": {"value": None, "status": "absent", "evidence_refs": []},
+        "carrier": {"value": None, "status": "absent", "evidence_refs": []},
+        "tag_link_visible": {"value": None, "status": "absent", "evidence_refs": []},
+    }
+
+    same_label_values = []
+    carrier_values = []
+    tag_link_values = []
+
+    for item in all_relations:
+        rels = item.get("relations", {}) if isinstance(item, dict) and "relations" in item else item
+
+        # same_label
+        sl = rels.get("same_label", {})
+        if sl.get("value") is not None:
+            same_label_values.append({
+                "value": sl["value"],
+                "evidence_refs": sl.get("evidence_refs", []),
+            })
+
+        # carrier
+        c = rels.get("carrier", {})
+        if c.get("value") is not None:
+            carrier_values.append({
+                "value": c["value"],
+                "evidence_refs": c.get("evidence_refs", []),
+            })
+
+        # tag_link_visible
+        tlv = rels.get("tag_link_visible", {})
+        if tlv.get("value") is not None:
+            tag_link_values.append({
+                "value": tlv["value"],
+                "evidence_refs": tlv.get("evidence_refs", []),
+            })
+
+    # same_label: 任一 true → true
+    if same_label_values:
+        has_true = any(v["value"] is True or v["value"] == "true" for v in same_label_values)
+        result["same_label"] = {
+            "value": has_true,
+            "status": "observed",
+            "evidence_refs": [ref for v in same_label_values for ref in v["evidence_refs"]],
+        }
+
+    # carrier: 取首个非空
+    if carrier_values:
+        result["carrier"] = {
+            "value": carrier_values[0]["value"],
+            "status": "observed",
+            "evidence_refs": carrier_values[0]["evidence_refs"],
+        }
+
+    # tag_link_visible: 任一 false → false
+    if tag_link_values:
+        has_false = any(v["value"] is False or v["value"] == "false" for v in tag_link_values)
+        result["tag_link_visible"] = {
+            "value": not has_false,
+            "status": "observed",
+            "evidence_refs": [ref for v in tag_link_values for ref in v["evidence_refs"]],
+        }
+
+    return result
+
+
+def _detect_conflicts(merged_facts: List[dict], all_facts: List[dict]) -> List[dict]:
+    """
+    检测同 key 不同值的冲突，记录到 conflicts。
+
+    只客观记录，不判违规。
+    """
+    conflicts = []
+
+    for fact in merged_facts:
+        if fact.get("_conflict_candidate"):
+            key = fact["key"]
+            all_values = []
+            for f in all_facts:
+                if f.get("key") == key and f.get("status") == "observed":
+                    all_values.append({
+                        "value": f.get("value"),
+                        "material_id": f.get("_source_material_id", "unknown"),
+                        "page": f.get("_source_page", 0),
+                    })
+
+            seen_values = set()
+            for v in all_values:
+                vstr = str(v["value"])
+                if vstr not in seen_values:
+                    seen_values.add(vstr)
+                    conflicts.append({
+                        "type": "fact_value_conflict",
+                        "key": key,
+                        "value": v["value"],
+                        "source_material_id": v["material_id"],
+                        "source_page": v["page"],
+                    })
+
+    return conflicts
+
+
+def extract(context: dict, read_material: Callable) -> dict:
+    """
+    **模块级 adapter 入口**，供 AuditPipeline 作为 extractor 调用。
+
+    签名固定: extract(context, read_material) -> BResult dict
+    配置示例: "extractor": "evidence.ocr_extractor:extract"
+
+    内部调用 OCRExtractor.extract_from_context() 完成实际工作。
+    """
+    extractor = OCRExtractor()
+    return extractor.extract_from_context(context, read_material)
 
 
 # ---- 兼容旧接口 ----
 
 _extractor_singleton = None
 
-def extract(image_path: str, evidence_id: str = "ev_001") -> dict:
+def extract_legacy(image_path: str, evidence_id: str = "ev_001") -> dict:
+    """兼容旧调用方式"""
     global _extractor_singleton
     if _extractor_singleton is None:
         _extractor_singleton = OCRExtractor()
