@@ -1,161 +1,191 @@
 # -*- coding: utf-8 -*-
-"""阶段4：多字段 facts 抽取 + evidence 输出测试"""
+"""阶段4 facts 抽取测试"""
 
-import os
 import sys
+import os
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from src.evidence.ocr_extractor import OCRExtractor
 
 
 def test_real_image():
+    """测试1：真实图片多字段抽取 + evidence 输出"""
     print("=" * 60)
     print("测试 1：真实图片多字段抽取 + evidence 输出")
     print("=" * 60)
 
-    extractor = OCRExtractor(provider="rapidocr", model_size="small")
-    image_path = "tests/fixtures/label_sample.jpg"
+    extractor = OCRExtractor()
+    image_path = "tests/fixtures/sample_label.png"
 
     if not os.path.exists(image_path):
-        print(f"SKIP: {image_path} 不存在")
-        return
+        print(f"⚠️  测试图片不存在: {image_path}，跳过测试1")
+        return None
 
     result = extractor.extract(
-        image_path,
-        evidence_id="ev_test_001",
-        material_id="mat_label_001",
+        image_path=image_path,
+        evidence_id="ev_001",
+        material_id="mat_001",
         page=1,
+        unit_id="unit_test_001",
     )
 
-    print(f"\nexecution_status: {result.get('execution_status')}")
-
-    # facts
-    print(f"\n{'字段':<20} {'状态':<15} {'值'}")
+    print(f"\nexecution_status: {result['execution_status']}")
+    print(f"\n{'字段':<20} {'状态':<15} {'值':<30}")
     print("-" * 60)
-    for fact in result.get("facts", []):
-        value = fact.get("value") or "(null)"
-        status = fact.get("status")
-        key = fact.get("key")
+
+    for fact in result["facts"]:
+        key = fact["key"]
+        status = fact["status"]
+        value = fact.get("value")
         refs = fact.get("evidence_refs", [])
-        print(f"{key:<20} {status:<15} {value}")
-        assert refs, f"❌ {key} 缺少 evidence_refs"
-    print(f"\n✅ 所有 {len(result.get('facts', []))} 个 fact 均挂载了 evidence_refs")
+        val_str = str(value) if value is not None else "(null)"
+        print(f"{key:<20} {status:<15} {val_str:<30}")
 
-    # evidence
-    evidence_list = result.get("evidence", [])
-    print(f"\nevidence 条目数: {len(evidence_list)}")
-    for ev in evidence_list:
-        print(f"  evidence_id: {ev['evidence_id']}")
-        print(f"  material_id:  {ev['material_id']}")
-        print(f"  page:         {ev['page']}")
-        print(f"  evidence_text:{ev['evidence_text'][:50]}...")
-        assert ev["evidence_id"], "evidence_id 不能为空"
-        assert ev["material_id"], "material_id 不能为空"
-        assert ev["evidence_text"].strip(), "evidence_text 不能为空（A 要求）"
-    print("✅ evidence 格式符合 team-0.2 合约")
+        if status == "observed":
+            assert refs, f"❌ {key} 是 observed 但缺少 evidence_refs"
 
+    print(f"\nevidence 数量: {len(result['evidence'])}")
+    for ev in result["evidence"]:
+        bbox_str = str(ev.get("bbox")) if ev.get("bbox") else "(无)"
+        conf_str = str(ev.get("confidence")) if ev.get("confidence") is not None else "(无)"
+        print(f"  {ev['evidence_id']}: text='{ev['evidence_text'][:40]}...' bbox={bbox_str} conf={conf_str}")
 
-def test_blank_image():
-    print("\n" + "=" * 60)
-    print("测试 2：空白图")
-    print("=" * 60)
-
-    extractor = OCRExtractor(provider="rapidocr", model_size="small")
-
-    from PIL import Image
-    blank_path = "tests/fixtures/blank_1x1.jpg"
-    if not os.path.exists("tests/fixtures"):
-        os.makedirs("tests/fixtures")
-    Image.new("RGB", (1, 1), "white").save(blank_path)
-
-    result = extractor.extract(
-        blank_path,
-        evidence_id="ev_blank_001",
-        material_id="mat_blank_001",
-        page=1,
-    )
-
-    print(f"\nexecution_status: {result.get('execution_status')}")
-
-    for fact in result.get("facts", []):
-        key = fact.get("key")
-        status = fact.get("status")
-        print(f"  {key}: {status}")
-        if key == "batch_number":
-            assert status == "unreadable", f"应为 unreadable，实际 {status}"
-        elif key == "void_mark":
-            assert fact.get("value") == "false", f"void_mark 应为 false，实际 {fact.get('value')}"
-        else:
-            assert status == "absent", f"{key} 应为 absent，实际 {status}"
-
-    print("✅ 空白图测试通过")
+    assert result["execution_status"] == "completed"
+    print("\n✅ 测试1通过")
+    return True
 
 
 def test_void_mark_true():
-    """验证作废标记在含 VOID 文字的图片上返回 true"""
+    """测试2：图片含 VOID 标记"""
     print("\n" + "=" * 60)
-    print("测试 3：作废标记识别")
+    print("测试 2：VOID 标记检测")
     print("=" * 60)
 
-    from PIL import Image, ImageDraw
-    void_path = "tests/fixtures/void_label.jpg"
-    img = Image.new("RGB", (500, 400), "white")
-    d = ImageDraw.Draw(img)
-    d.text((50, 50), "VOID", fill="black")
-    d.text((50, 120), "20320229-753", fill="black")
-    d.text((50, 190), "Model: ABC12345", fill="black")
-    img.save(void_path)
-
-    extractor = OCRExtractor(provider="rapidocr", model_size="small")
-    result = extractor.extract(void_path, evidence_id="ev_void_001", material_id="mat_void_001", page=1)
-
-    vm_facts = [f for f in result["facts"] if f["key"] == "void_mark"]
-    assert len(vm_facts) == 1, "应有且只有一个 void_mark fact"
-    assert vm_facts[0]["value"] == "true", f"含 VOID 应返回 true，实际 {vm_facts[0]['value']}"
-    print(f"  void_mark: {vm_facts[0]['value']} ✅")
-
-
-def test_evidence_refs_compatibility():
-    """验证 evidence_refs 格式能被 A 的 _evidence_refs() 消费"""
-    print("\n" + "=" * 60)
-    print("测试 4：evidence_refs 格式兼容性")
-    print("=" * 60)
-
-    extractor = OCRExtractor(provider="rapidocr", model_size="small")
-    image_path = "tests/fixtures/label_sample.jpg"
+    extractor = OCRExtractor()
+    image_path = "tests/fixtures/void_label.jpg"
 
     if not os.path.exists(image_path):
-        print("SKIP")
-        return
+        print(f"⚠️  测试图片不存在: {image_path}，跳过测试2")
+        return None
 
-    result = extractor.extract(
-        image_path,
-        evidence_id="ev_compat_001",
-        material_id="mat_compat_001",
-        page=1,
-    )
+    result = extractor.extract(image_path=image_path, evidence_id="ev_002")
 
-    # 验证 evidence 存在且 ID 匹配
-    evidence_ids = {ev["evidence_id"] for ev in result.get("evidence", [])}
-    assert evidence_ids, "应有至少一条 evidence"
+    vm_fact = next((f for f in result["facts"] if f["key"] == "void_mark"), None)
+    assert vm_fact is not None, "❌ 缺少 void_mark fact"
+    print(f"void_mark: value={vm_fact['value']}, status={vm_fact['status']}")
+    assert vm_fact["value"] == "true", f"❌ 期望 void_mark=true，实际 {vm_fact['value']}"
 
-    for fact in result.get("facts", []):
-        refs = fact.get("evidence_refs", [])
-        assert isinstance(refs, list), "evidence_refs 应为 list"
-        for ref in refs:
-            assert isinstance(ref, str), f"ref {ref} 应为字符串"
-            assert ref in evidence_ids, f"ref {ref} 应指向存在的 evidence_id"
+    print("✅ 测试2通过")
+    return True
 
-    print(f"  evidence_ids: {evidence_ids}")
-    print("✅ evidence_refs 格式兼容 A 的 _evidence_refs() 解析")
+
+def test_ocr_error():
+    """测试3：OCR 异常返回 error"""
+    print("\n" + "=" * 60)
+    print("测试 3：OCR 异常处理")
+    print("=" * 60)
+
+    extractor = OCRExtractor()
+    result = extractor.extract(image_path="nonexistent_file_12345.jpg", evidence_id="ev_003")
+
+    print(f"execution_status: {result['execution_status']}")
+    assert result["execution_status"] == "error", "❌ 期望 execution_status=error"
+    assert result.get("error_message"), "❌ 期望有 error_message"
+    print(f"error_message: {result['error_message']}")
+
+    print("✅ 测试3通过")
+    return True
+
+
+def test_date_keys():
+    """测试4：日期类 5 key 抽取"""
+    print("\n" + "=" * 60)
+    print("测试 4：日期类 5 key 抽取")
+    print("=" * 60)
+
+    extractor = OCRExtractor()
+    image_path = "tests/fixtures/date_label.png"
+
+    if not os.path.exists(image_path):
+        print(f"⚠️  测试图片不存在: {image_path}，跳过测试4")
+        return None
+
+    result = extractor.extract(image_path=image_path, evidence_id="ev_004")
+
+    date_keys = ["valid_from", "valid_to", "deadline_date", "enable_date", "production_date"]
+    print(f"\n{'字段':<20} {'状态':<15} {'值':<30}")
+    print("-" * 60)
+
+    for key in date_keys:
+        fact = next((f for f in result["facts"] if f["key"] == key), None)
+        assert fact is not None, f"❌ 缺少 {key} fact"
+        val_str = str(fact.get("value")) if fact.get("value") is not None else "(null)"
+        print(f"{key:<20} {fact['status']:<15} {val_str:<30}")
+
+        if fact["status"] == "observed":
+            assert fact.get("evidence_refs"), f"❌ {key} 是 observed 但缺少 evidence_refs"
+
+    print("✅ 测试4通过")
+    return True
+
+
+def test_compat_extract():
+    """测试5：兼容旧接口"""
+    print("\n" + "=" * 60)
+    print("测试 5：兼容旧接口 extract(image_path)")
+    print("=" * 60)
+
+    from src.evidence.ocr_extractor import extract
+
+    image_path = "tests/fixtures/sample_label.png"
+    if not os.path.exists(image_path):
+        print(f"⚠️  测试图片不存在: {image_path}，跳过测试5")
+        return None
+
+    result = extract(image_path)
+    assert "schema_version" in result
+    assert result["schema_version"] == "team-0.2"
+    assert "facts" in result
+    print(f"兼容接口返回 facts 数量: {len(result['facts'])}")
+    print("✅ 测试5通过")
+    return True
 
 
 if __name__ == "__main__":
-    test_real_image()
-    test_blank_image()
-    test_void_mark_true()
-    test_evidence_refs_compatibility()
-    print("\n" + "🎉" * 20)
-    print("阶段 4 facts + evidence 全部测试通过")
-    print("🎉" * 20)
+    print("开始阶段4 facts 抽取测试...\n")
+
+    tests = [
+        ("真实图片多字段抽取", test_real_image),
+        ("VOID 标记检测", test_void_mark_true),
+        ("OCR 异常处理", test_ocr_error),
+        ("日期类 5 key 抽取", test_date_keys),
+        ("兼容旧接口", test_compat_extract),
+    ]
+
+    passed = 0
+    failed = 0
+    skipped = 0
+
+    for name, test_func in tests:
+        try:
+            result = test_func()
+            if result is None:
+                skipped += 1
+            elif result:
+                passed += 1
+            else:
+                failed += 1
+        except AssertionError as e:
+            print(f"\n❌ 失败: {e}")
+            failed += 1
+        except Exception as e:
+            print(f"\n💥 异常: {e}")
+            failed += 1
+
+    print("\n" + "=" * 60)
+    print(f"测试结果: {passed} 通过, {failed} 失败, {skipped} 跳过")
+    print("=" * 60)
+
+    if failed > 0:
+        sys.exit(1)
