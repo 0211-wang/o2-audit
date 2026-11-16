@@ -119,25 +119,41 @@ python -B -m unittest tests.test_team_a -v
 约定：
 
 - **对象** → 用 `evidence` 表达。一条 evidence 就是一个可定位对象（材料 + 源页 + bbox + 原文）。
-- **关系** → 用 `fact` 表达。`value` 取 `"true"` / `"false"` / `"same"` / `"different"` 等枚举，`evidence_refs` 同时指向关系两端的 evidence，语义由 A 按规则解释。
+- **关系** → 用 `fact` 表达。布尔命题用 `"true"` / `"false"`，`evidence_refs` 同时指向关系两端的 evidence，语义由 A 按规则解释。
 - **命名**：snake_case、单数、不带规则号；同一含义只用一个名字。
 
 已规划的 fact 词汇（新增名字先在此登记，再由 A 加 handler）：
 
-| fact key | 取值 | 用于 |
-|---|---|---|
-| `batch_number` | `YYYYMMDD-NNN` 原文 | R014 |
-| `model_field` | 字符串 | B001 型号字段 |
-| `material_number` | 字符串 | B001 / R013 / R049 |
-| `same_label` | `"true"` / `"false"` | B001 第 2 项、R021 |
-| `carrier` | `"outer_package"` / `"attached_tag"` | B001 第 2 项、R022 |
-| `tag_link_visible` | `"true"` / `"false"` | B001 第 2 项、R004 |
-| `certificate_no` / `valid_from` / `valid_to` / `covered_models` | 字符串 | B001 第 3–4 项、R043–R045 |
-| `void_mark` | `"true"` / `"false"` / `"unknown"` | B001 第 5 项、R046 |
+| fact key | 取值 | 语义 | 用于 |
+|---|---|---|---|
+| `batch_number` | `YYYYMMDD-NNN` 原文 | 包装上印的批次号 | R014 |
+| `model_field` | 字符串 | 标为"型号"的字段值 | B001、R007 |
+| `material_number` | 字符串 | 标为"材料编号"的字段值 | B001、R013、R049 |
+| `same_label` | `"true"` / `"false"` | 型号与材料编号落在**同一张**有可辨认边界的标签内 | B001 第 2 项、R021 |
+| `carrier` | `"outer_package"` / `"attached_tag"` | 承载被核验字段的载体 | B001 第 2 项、R022 |
+| `tag_link_visible` | `"true"` / `"false"` | 同一张图里同时可见附签、连接件与被连接的包装或商品 | B001 第 2 项、R004 |
+| `void_marked` | `"true"` / `"false"` | 该标签/文件有清晰可辨的作废标记 | B001 第 5 项、R046 |
+| `supplement_same_field` | `"true"` / `"false"` | 补图与主图是同一目标字段 | R005 |
+| `certificate_no` / `valid_from` / `valid_to` / `covered_models` | 字符串 | 证明文件字段 | B001 第 3–4 项、R043–R045 |
+
+**不进这张表的**：`number_match`、`model_match`、`expiry_ok` 这类"比较结论"。它们是 A 按规则算出来的，B 只交原文与事实，A 负责比。B 如果输出了它们，A 会忽略。
+
+### 8.5 命名与取值约定
+
+1. **布尔 fact 用命题式名字**，读出来是一句话：`same_label`、`tag_link_visible`、`void_marked`。
+   - 不建议 `label_on_package`：它把"载体"和"贴在哪"混在一起，true 指什么不明确；载体改用枚举 `carrier`。
+   - 不建议 `tag_attached`：附签"贴着"不等于"连接关系可见"，后者才是 R004/B001 要的，所以用 `tag_link_visible`。
+2. **value 统一为字符串**：布尔 `"true"` / `"false"`，枚举用表里的小写字面量，数值用十进制字符串（保留前导零也照原样）。
+3. **不造 `"unknown"` 这个值**：判不了就用 `status` 表达 —— 读不清 `unreadable`、材料没交 `not_submitted`、拿不到 `unknown`，此时 `value` 一律 `null`。
+4. **一条 fact 只表达一个判断**；多条 `evidence_refs` 表示"这个判断由这几处对象共同支持"，不能把两个判断塞进一条。
+5. `same_label` 若一个单元里有多组候选标签，按**每一组**各发一条（`value` 相同时也要分开发，否则丢失对应关系），C 的 `_adapter_result` 只要求 `facts` 是数组，允许多条同名。
+
 
 ### 8.2 作废标记：R014 不用，但请照常输出
 
-- R014 原文没有作废条款，所以 A 在 R014 里**不消费** `void_mark`：即使标签标了作废，仍按可见字段判，多值仍按冲突处理。
+- 名字统一为 `void_marked`（原表里的 `void_mark` 已改名，避免"字段名 = 对象、值 = 是否存在"这种混用；如果已经写成 `void_mark` 告诉我，以本节为准改一次，不要两套并存）。
+- 取值只有 `"true"` / `"false"`；标记模糊到看不清时用 `status="unreadable"` + `value=null`，**不要**写 `"unknown"`。
+- R014 原文没有作废条款，所以 A 在 R014 里**不消费** `void_marked`：即使标签标了作废，仍按可见字段判，多值仍按冲突处理。
 - 但请 B **不要在抽取层过滤**掉作废标签/作废文件：B001 第 5 项和 R046 需要它，过滤掉 A 就没法判。
 - 建议作为独立 fact 输出，不改变 `batch_number` 的值。
 
