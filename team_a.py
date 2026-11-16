@@ -1,4 +1,4 @@
-﻿"""A-side rule judge for the O2 audit pipeline (team-0.2 contract).
+"""A-side rule judge for the O2 audit pipeline (team-0.2 contract).
 
 The pipeline calls ``judge(context, b_result, artifact)`` and expects an AResult
 dict. ``artifact["rule"]`` carries the frozen rule text and version, and
@@ -198,6 +198,7 @@ def _evidence_refs(facts, evidence_index):
             str(item.get("material_id") or ""),
             item.get("page") or 0,
             str(item.get("evidence_text") or ""),
+            str(item.get("bbox")),
             ref,
         )
 

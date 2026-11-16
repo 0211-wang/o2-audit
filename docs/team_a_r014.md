@@ -109,3 +109,48 @@ python -B -m unittest tests.test_team_a -v
 6. **F04/F05 位置与图形**（R019–R030）：依赖 bbox，先等 B 的几何证据稳定；
 7. **F01 证据完整性**（R001–R006）：依赖材料与视图元数据；
 8. **F10 边界**（R055–R060）：适用性短路 + R059/R060 语义缺口，单独写澄清产物。
+
+## 8. 与 B 的接口决定（2026-11-16）
+
+### 8.1 objects / relations：不新增顶层结构
+
+冻结的 `team-0.2` 只有 `facts` / `evidence` / `missing_materials` / `conflicts` / `warnings` 五个数组，C 的 `_adapter_result` 也只校验这五个。再往 `b_result` 里加 `objects` / `relations`，属于**没有校验器保护**的扩展，A 无法保证一定消费到。
+
+约定：
+
+- **对象** → 用 `evidence` 表达。一条 evidence 就是一个可定位对象（材料 + 源页 + bbox + 原文）。
+- **关系** → 用 `fact` 表达。`value` 取 `"true"` / `"false"` / `"same"` / `"different"` 等枚举，`evidence_refs` 同时指向关系两端的 evidence，语义由 A 按规则解释。
+- **命名**：snake_case、单数、不带规则号；同一含义只用一个名字。
+
+已规划的 fact 词汇（新增名字先在此登记，再由 A 加 handler）：
+
+| fact key | 取值 | 用于 |
+|---|---|---|
+| `batch_number` | `YYYYMMDD-NNN` 原文 | R014 |
+| `model_field` | 字符串 | B001 型号字段 |
+| `material_number` | 字符串 | B001 / R013 / R049 |
+| `same_label` | `"true"` / `"false"` | B001 第 2 项、R021 |
+| `carrier` | `"outer_package"` / `"attached_tag"` | B001 第 2 项、R022 |
+| `tag_link_visible` | `"true"` / `"false"` | B001 第 2 项、R004 |
+| `certificate_no` / `valid_from` / `valid_to` / `covered_models` | 字符串 | B001 第 3–4 项、R043–R045 |
+| `void_mark` | `"true"` / `"false"` / `"unknown"` | B001 第 5 项、R046 |
+
+### 8.2 作废标记：R014 不用，但请照常输出
+
+- R014 原文没有作废条款，所以 A 在 R014 里**不消费** `void_mark`：即使标签标了作废，仍按可见字段判，多值仍按冲突处理。
+- 但请 B **不要在抽取层过滤**掉作废标签/作废文件：B001 第 5 项和 R046 需要它，过滤掉 A 就没法判。
+- 建议作为独立 fact 输出，不改变 `batch_number` 的值。
+
+### 8.3 版本隔离：extractor 不做版本判断
+
+- 对，B 不需要判断。版本由 `build` 按 `rule_id@version` 冻结产物、`infer` 按 context 选择，A 在 `judge` 里再校验一次（不一致直接 `error`）。
+- B 只输出客观事实，不读 `rule_version`，也不在抽取层套阈值（100 mm / 80 mm 是 A 的参数）。
+- 若某版本要求的字段集合不同，B 按**超集**抽即可，A 按版本取用。
+
+### 8.4 evidence_refs：能查到，但有三个前提
+
+1. 必须指向**本单元** `evidence` 里真实存在的 `evidence_id`（跨单元借用会被 pipeline 拒绝）；
+2. 对应 evidence 的 `material_id` + `page` 必须出现在输入的 `materials` 里；
+3. `evidence_text` 不要为空：它参与排序，为空不会崩，但同页同框的多条证据会退化成按 id 排，可能重新引入顺序依赖。
+- A 会去重、丢弃悬空引用，并按 `material_id → page → text → bbox` 排序输出。
+
