@@ -1,0 +1,394 @@
+[
+  {
+    "name": "valid_leap_day",
+    "context": {
+      "audit_unit_id": "mock_unit_valid_leap_day",
+      "sample_id": "mock_sample_valid_leap_day",
+      "rule_id": "R014",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {},
+      "materials": [
+        {
+          "material_id": "mock_material_valid_leap_day",
+          "role": "package_photos",
+          "relative_path": "assets/placeholder.png",
+          "media_type": "image/png",
+          "page_index": 1
+        }
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_valid_leap_day",
+      "execution_status": "completed",
+      "facts": [
+        {
+          "key": "batch_number",
+          "status": "observed",
+          "value": "20240229-007",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "mock_batch_number",
+          "source": "package_image",
+          "material_id": "mock_material_valid_leap_day",
+          "page": 1,
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ],
+          "location": "合成包装批次号区域",
+          "evidence_text": "批次号：20240229-007",
+          "confidence": null
+        }
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_valid_leap_day",
+      "execution_status": "completed",
+      "verdict": "pass",
+      "applicability": "applicable",
+      "reason_code": "batch_number_valid",
+      "reason": "公历日期有效且流水号恰好三位。",
+      "evidence_refs": [
+        "mock_batch_number"
+      ],
+      "hit_rules": [],
+      "rule_results": [
+        {
+          "rule_id": "R014",
+          "status": "pass",
+          "reason": "公历日期有效且流水号恰好三位。",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "pass",
+      "applicability": "applicable",
+      "reason_code": "batch_number_valid",
+      "evidence": [
+        {
+          "material_id": "mock_material_valid_leap_day",
+          "page_index": 1,
+          "fact": "批次号：20240229-007",
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "invalid_non_leap_day",
+    "context": {
+      "audit_unit_id": "mock_unit_invalid_non_leap_day",
+      "sample_id": "mock_sample_invalid_non_leap_day",
+      "rule_id": "R014",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {},
+      "materials": [
+        {
+          "material_id": "mock_material_invalid_non_leap_day",
+          "role": "package_photos",
+          "relative_path": "assets/placeholder.png",
+          "media_type": "image/png",
+          "page_index": 1
+        }
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_invalid_non_leap_day",
+      "execution_status": "completed",
+      "facts": [
+        {
+          "key": "batch_number",
+          "status": "observed",
+          "value": "20230229-007",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "mock_batch_number",
+          "source": "package_image",
+          "material_id": "mock_material_invalid_non_leap_day",
+          "page": 1,
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ],
+          "location": "合成包装批次号区域",
+          "evidence_text": "批次号：20230229-007",
+          "confidence": null
+        }
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_invalid_non_leap_day",
+      "execution_status": "completed",
+      "verdict": "reject",
+      "applicability": "applicable",
+      "reason_code": "batch_date_invalid",
+      "reason": "2023 年 2 月没有第 29 日。",
+      "evidence_refs": [
+        "mock_batch_number"
+      ],
+      "hit_rules": [
+        "R014"
+      ],
+      "rule_results": [
+        {
+          "rule_id": "R014",
+          "status": "reject",
+          "reason": "2023 年 2 月没有第 29 日。",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "reject",
+      "applicability": "applicable",
+      "reason_code": "batch_date_invalid",
+      "evidence": [
+        {
+          "material_id": "mock_material_invalid_non_leap_day",
+          "page_index": 1,
+          "fact": "批次号：20230229-007",
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "short_serial",
+    "context": {
+      "audit_unit_id": "mock_unit_short_serial",
+      "sample_id": "mock_sample_short_serial",
+      "rule_id": "R014",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {},
+      "materials": [
+        {
+          "material_id": "mock_material_short_serial",
+          "role": "package_photos",
+          "relative_path": "assets/placeholder.png",
+          "media_type": "image/png",
+          "page_index": 1
+        }
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_short_serial",
+      "execution_status": "completed",
+      "facts": [
+        {
+          "key": "batch_number",
+          "status": "observed",
+          "value": "20240229-07",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "mock_batch_number",
+          "source": "package_image",
+          "material_id": "mock_material_short_serial",
+          "page": 1,
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ],
+          "location": "合成包装批次号区域",
+          "evidence_text": "批次号：20240229-07",
+          "confidence": null
+        }
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_short_serial",
+      "execution_status": "completed",
+      "verdict": "reject",
+      "applicability": "applicable",
+      "reason_code": "batch_number_format",
+      "reason": "流水号只有两位。",
+      "evidence_refs": [
+        "mock_batch_number"
+      ],
+      "hit_rules": [
+        "R014"
+      ],
+      "rule_results": [
+        {
+          "rule_id": "R014",
+          "status": "reject",
+          "reason": "流水号只有两位。",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "reject",
+      "applicability": "applicable",
+      "reason_code": "batch_number_format",
+      "evidence": [
+        {
+          "material_id": "mock_material_short_serial",
+          "page_index": 1,
+          "fact": "批次号：20240229-07",
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "unreadable_batch_number",
+    "context": {
+      "audit_unit_id": "mock_unit_unreadable_batch_number",
+      "sample_id": "mock_sample_unreadable_batch_number",
+      "rule_id": "R014",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {},
+      "materials": [
+        {
+          "material_id": "mock_material_unreadable_batch_number",
+          "role": "package_photos",
+          "relative_path": "assets/placeholder.png",
+          "media_type": "image/png",
+          "page_index": 1
+        }
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_unreadable_batch_number",
+      "execution_status": "completed",
+      "facts": [
+        {
+          "key": "batch_number",
+          "status": "unreadable",
+          "value": null,
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "mock_batch_number",
+          "source": "package_image",
+          "material_id": "mock_material_unreadable_batch_number",
+          "page": 1,
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ],
+          "location": "合成包装批次号区域",
+          "evidence_text": "批次号区域被遮挡，内容不可读。",
+          "confidence": null
+        }
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_unit_unreadable_batch_number",
+      "execution_status": "completed",
+      "verdict": "ambiguous",
+      "applicability": "applicable",
+      "reason_code": "batch_number_unreadable",
+      "reason": "批次号区域被遮挡。",
+      "evidence_refs": [
+        "mock_batch_number"
+      ],
+      "hit_rules": [],
+      "rule_results": [
+        {
+          "rule_id": "R014",
+          "status": "ambiguous",
+          "reason": "批次号区域被遮挡。",
+          "evidence_refs": [
+            "mock_batch_number"
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "ambiguous",
+      "applicability": "applicable",
+      "reason_code": "batch_number_unreadable",
+      "evidence": [
+        {
+          "material_id": "mock_material_unreadable_batch_number",
+          "page_index": 1,
+          "fact": "批次号区域被遮挡，内容不可读。",
+          "bbox": [
+            0.1,
+            0.25,
+            0.8,
+            0.4
+          ]
+        }
+      ]
+    }
+  }
+]

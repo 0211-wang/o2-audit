@@ -1,101 +1,59 @@
-"""阶段 3 验收测试。"""
-import sys
-sys.path.insert(0, "src")
+"""Verify local RapidOCR on the four official R014 development images."""
 
-from PIL import Image, ImageDraw, ImageFont
-import io
+import argparse
+import os
+import unittest
+from pathlib import Path
 
-from evidence.ocr_extractor import extract
-from evidence.evidence_builder import validate
-
-
-def make_test_image(text: str, width=500, height=120) -> bytes:
-    img = Image.new("RGB", (width, height), color="white")
-    draw = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.truetype("arial.ttf", 28)
-    except:
-        font = ImageFont.load_default()
-    draw.text((20, 40), text, fill="black", font=font)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+from src.artifacts import material_reader
+from src.evidence.ocr_extractor import extract
+from src.pipeline import _adapter_result, _official_evidence
+from src.protocol import Protocol
 
 
-def run_test(name, image_bytes, expected_status, expected_value=None):
-    print(f"\n{'='*50}")
-    print(f"  {name}")
-    print(f"{'='*50}")
+class PublicR014OcrTests(unittest.TestCase):
+    official_dir = os.getenv("O2_OFFICIAL_DIR")
 
-    def fake_read(mid):
-        return {"success": True, "bytes": image_bytes, "content_type": "image/png", "error_code": None, "error_msg": None}
+    def test_public_examples(self):
+        if self.official_dir is None:
+            self.skipTest("Set O2_OFFICIAL_DIR to verify the public originals")
+        official = Path(self.official_dir).expanduser().resolve()
+        protocol = Protocol(official)
+        dev = official / "03_公开开发集"
+        input_path = dev / "inputs" / "audit_inputs.jsonl"
+        tasks = [row for row in protocol.read_rows(input_path, missing_ok=False) if row["rule_id"] == "R014"]
+        references = protocol.read_rows(dev / "references" / "audit_gold.jsonl", missing_ok=False)
+        gold = {row["audit_unit_id"]: row for row in references if row["rule_id"] == "R014"}
+        self.assertEqual(len(tasks), 4)
+        self.assertEqual({task["audit_unit_id"] for task in tasks}, set(gold))
 
-    context = {"material_id": "r014_test", "page_index": 1}
-    result = extract(context, fake_read)
-    errors = validate(result, context)
-
-    print(f"  execution_status: {result.get('execution_status')}")
-    facts = result.get("facts", [])
-    if facts:
-        f = facts[0]
-        print(f"  fact status:      {f['status']}")
-        print(f"  fact value:       {f['value']}")
-        status_ok = f["status"] == expected_status
-        if expected_value:
-            value_ok = f.get("value") == expected_value
-            print(f"  value match:      {'✅' if value_ok else '❌'} (expected {expected_value})")
-        else:
-            value_ok = True
-    else:
-        status_ok = expected_status == "error" and result.get("execution_status") == "error"
-        value_ok = True
-        print(f"  facts: (empty), status match: {'✅' if status_ok else '❌'}")
-
-    print(f"  self-check:       {'✅ pass' if not errors else '❌ ' + str(errors)}")
-    return status_ok and value_ok
+        for task in tasks:
+            uid = task["audit_unit_id"]
+            reference = gold[uid]
+            with self.subTest(case=reference["case_name"]):
+                source = reference["evidence"][0]
+                expected = source["visible_facts"][0]
+                extracted = extract(task, material_reader(input_path, task, protocol))
+                result = _adapter_result("extract", extracted, uid)
+                (fact,) = result["facts"]
+                self.assertEqual(fact["key"], "batch_number")
+                self.assertEqual(fact["status"], "observed" if expected["readable"] else "unreadable")
+                expected_value = expected["text"].partition("：")[2] if expected["readable"] else None
+                self.assertEqual(fact["value"], expected_value)
+                (evidence,) = _official_evidence(task, result, {"evidence_refs": fact["evidence_refs"]})
+                self.assertEqual(evidence["material_id"], source["material_id"])
+                self.assertEqual(evidence["page_index"], source["page_index"])
+                if expected["readable"]:
+                    self.assertIn(expected_value, evidence["fact"])
 
 
-# 测试 1：合法闰日
-img1 = make_test_image("batch: 20320229-753")
-ok1 = run_test("测试 1：合法闰日 20320229-753", img1, "observed", "20320229-753")
-
-# 测试 2：非法日期
-img2 = make_test_image("batch: 20310229-753")
-ok2 = run_test("测试 2：非法日期 20310229-753", img2, "observed", "20310229-753")
-
-# 测试 3：流水号短
-img3 = make_test_image("batch: 20320229-75")
-ok3 = run_test("测试 3：流水号短 20320229-75", img3, "observed", "20320229-75")
-
-# 测试 4：遮挡（空白图）
-blank = Image.new("RGB", (400, 100), color="white")
-buf4 = io.BytesIO()
-blank.save(buf4, format="PNG")
-ok4 = run_test("测试 4：遮挡（空白图）", buf4.getvalue(), "unreadable")
-
-# 测试 5：读取失败
-def fake_read_fail(mid):
-    return {"success": False, "bytes": None, "content_type": None, "error_code": "timeout", "error_msg": "timeout"}
-
-print(f"\n{'='*50}")
-print("  测试 5：读取失败 → error")
-print(f"{'='*50}")
-result5 = extract({"material_id": "x", "page_index": 1}, fake_read_fail)
-errors5 = validate(result5, {"material_id": "x", "page_index": 1})
-print(f"  execution_status: {result5.get('execution_status')}")
-print(f"  error_code: {result5.get('error_code')}")
-ok5 = result5.get("execution_status") == "error" and len(result5.get("facts", [])) == 0
-print(f"  error check: {'✅' if ok5 else '❌'}")
-
-# 汇总
-print(f"\n{'='*50}")
-print("  阶段 3 验收汇总")
-print(f"{'='*50}")
-print(f"  测试 1 (合法闰日):  {'✅' if ok1 else '❌'}")
-print(f"  测试 2 (非法日期):  {'✅' if ok2 else '❌'}")
-print(f"  测试 3 (流水号短):  {'✅' if ok3 else '❌'}")
-print(f"  测试 4 (遮挡):      {'✅' if ok4 else '❌'}")
-print(f"  测试 5 (error):     {'✅' if ok5 else '❌'}")
-
-all_ok = all([ok1, ok2, ok3, ok4, ok5])
-print(f"\n  {'🎉 全部通过！' if all_ok else '⚠️ 有失败项，检查上面输出'}")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--official-dir", type=Path, default=os.getenv("O2_OFFICIAL_DIR"))
+    args = parser.parse_args()
+    if args.official_dir is None:
+        parser.error("Set O2_OFFICIAL_DIR or pass --official-dir")
+    PublicR014OcrTests.official_dir = args.official_dir
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicR014OcrTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    raise SystemExit(not result.wasSuccessful())

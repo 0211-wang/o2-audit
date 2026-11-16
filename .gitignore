@@ -1,1 +1,8 @@
 .env
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+artifacts/
+runs/
+data/
