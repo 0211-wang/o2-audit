@@ -6,7 +6,7 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from src.evidence.ocr_extractor import OCRExtractor
+from src.evidence.ocr_stage7 import OCRExtractor
 
 
 def test_same_label_on_pack_label():
@@ -23,16 +23,17 @@ def test_same_label_on_pack_label():
         return None
 
     result = extractor.extract(image_path=image_path, evidence_id="ev_rel_001")
-    same_label_fact = next((f for f in result["facts"] if f["key"] == "same_label"), None)
+    same_label_relation = result["relations"].get("same_label")
 
-    assert same_label_fact is not None, "❌ 缺少 same_label fact"
-    print(f"same_label: value={same_label_fact['value']}, status={same_label_fact['status']}")
-    print(f"evidence_refs: {same_label_fact.get('evidence_refs', [])}")
+    assert same_label_relation is not None, "❌ 缺少 same_label relation"
+    print(f"same_label: value={same_label_relation['value']}, status={same_label_relation['status']}")
+    print(f"evidence_refs: {same_label_relation.get('evidence_refs', [])}")
 
     # 包装图上型号和材料编号在同一标签内 → true
-    assert same_label_fact["value"] == "true", f"❌ 期望 same_label=true，实际 {same_label_fact['value']}"
-    assert same_label_fact["status"] == "observed"
-    assert same_label_fact.get("evidence_refs"), "❌ same_label 缺少 evidence_refs"
+    value = same_label_relation["value"]
+    assert value is True or value == "true", f"❌ 期望 same_label=true，实际 {same_label_relation['value']}"
+    assert same_label_relation["status"] == "observed"
+    assert same_label_relation.get("evidence_refs"), "❌ same_label 缺少 evidence_refs"
 
     print("✅ 测试1通过")
     return True
@@ -52,14 +53,14 @@ def test_carrier_on_pack_label():
         return None
 
     result = extractor.extract(image_path=image_path, evidence_id="ev_rel_002")
-    carrier_fact = next((f for f in result["facts"] if f["key"] == "carrier"), None)
+    carrier_relation = result["relations"].get("carrier")
 
-    assert carrier_fact is not None, "❌ 缺少 carrier fact"
-    print(f"carrier: value={carrier_fact['value']}, status={carrier_fact['status']}")
+    assert carrier_relation is not None, "❌ 缺少 carrier relation"
+    print(f"carrier: value={carrier_relation['value']}, status={carrier_relation['status']}")
 
     # 包装图上有"包装资料"标题 → outer_package
-    assert carrier_fact["value"] == "outer_package", f"❌ 期望 carrier=outer_package，实际 {carrier_fact['value']}"
-    assert carrier_fact["status"] == "observed"
+    assert carrier_relation["value"] == "outer_package", f"❌ 期望 carrier=outer_package，实际 {carrier_relation['value']}"
+    assert carrier_relation["status"] == "observed"
 
     print("✅ 测试2通过")
     return True
@@ -79,13 +80,14 @@ def test_tag_link_visible_on_pack_label():
         return None
 
     result = extractor.extract(image_path=image_path, evidence_id="ev_rel_003")
-    link_fact = next((f for f in result["facts"] if f["key"] == "tag_link_visible"), None)
+    link_relation = result["relations"].get("tag_link_visible")
 
-    assert link_fact is not None, "❌ 缺少 tag_link_visible fact"
-    print(f"tag_link_visible: value={link_fact['value']}, status={link_fact['status']}")
+    assert link_relation is not None, "❌ 缺少 tag_link_visible relation"
+    print(f"tag_link_visible: value={link_relation['value']}, status={link_relation['status']}")
 
     # 包装图无附签特征 → false
-    assert link_fact["value"] == "false", f"❌ 期望 tag_link_visible=false，实际 {link_fact['value']}"
+    value = link_relation["value"]
+    assert value is False or value == "false", f"❌ 期望 tag_link_visible=false，实际 {link_relation['value']}"
 
     print("✅ 测试3通过")
     return True
@@ -106,15 +108,15 @@ def test_void_image_relations():
 
     result = extractor.extract(image_path=image_path, evidence_id="ev_rel_004")
 
-    same_label_fact = next((f for f in result["facts"] if f["key"] == "same_label"), None)
-    assert same_label_fact is not None
-    print(f"same_label: value={same_label_fact['value']}, status={same_label_fact['status']}")
+    same_label_relation = result["relations"].get("same_label")
+    assert same_label_relation is not None
+    print(f"same_label: value={same_label_relation['value']}, status={same_label_relation['status']}")
     # VOID 图只有型号无材料编号 → unreadable
-    assert same_label_fact["status"] in ("unreadable", "observed"), "❌ same_label 状态异常"
+    assert same_label_relation["status"] in ("unreadable", "observed"), "❌ same_label 状态异常"
 
-    carrier_fact = next((f for f in result["facts"] if f["key"] == "carrier"), None)
-    assert carrier_fact is not None
-    print(f"carrier: value={carrier_fact['value']}, status={carrier_fact['status']}")
+    carrier_relation = result["relations"].get("carrier")
+    assert carrier_relation is not None
+    print(f"carrier: value={carrier_relation['value']}, status={carrier_relation['status']}")
 
     print("✅ 测试4通过")
     return True
@@ -135,13 +137,13 @@ def test_date_image_relations():
 
     result = extractor.extract(image_path=image_path, evidence_id="ev_rel_005")
 
-    same_label_fact = next((f for f in result["facts"] if f["key"] == "same_label"), None)
-    assert same_label_fact is not None
-    print(f"same_label: value={same_label_fact['value']}, status={same_label_fact['status']}")
+    same_label_relation = result["relations"].get("same_label")
+    assert same_label_relation is not None
+    print(f"same_label: value={same_label_relation['value']}, status={same_label_relation['status']}")
 
-    carrier_fact = next((f for f in result["facts"] if f["key"] == "carrier"), None)
-    assert carrier_fact is not None
-    print(f"carrier: value={carrier_fact['value']}, status={carrier_fact['status']}")
+    carrier_relation = result["relations"].get("carrier")
+    assert carrier_relation is not None
+    print(f"carrier: value={carrier_relation['value']}, status={carrier_relation['status']}")
 
     print("✅ 测试5通过")
     return True

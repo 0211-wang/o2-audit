@@ -13,7 +13,7 @@ import unittest
 
 sys.path.insert(0, "src")
 
-from evidence.ocr_extractor import OCRExtractor
+from evidence.ocr_stage7 import OCRExtractor
 from evidence.types import BResult, Fact, Evidence
 
 

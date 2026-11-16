@@ -1,16 +1,11 @@
 # -*- coding: utf-8 -*-
 """测试 pipeline adapter：facts 合并 / relations 综合 / 冲突检测 / 集成"""
 
-import sys
-import os
 import unittest
-from typing import Callable, Dict, Any
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-# 确保项目根目录在 sys.path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from evidence.ocr_extractor import (
+from src.evidence.ocr_stage7 import (
     _merge_facts,
     _compute_relations,
     _detect_conflicts,
@@ -209,21 +204,17 @@ class TestRunExtractIntegration(unittest.TestCase):
             "scenario": "test",
         }
 
-        def fake_read_material(material_id: str) -> bytes:
-            # 返回一个最小合法 PNG（1x1 透明像素）
-            return bytes([
-                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-                0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-                0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-                0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-                0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-                0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-                0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-                0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-                0x42, 0x60, 0x82,
-            ])
-
-        result = extract(context, fake_read_material)
+        image = (
+            Path(__file__).resolve().parent
+            / "tests/fixtures/contracts/r014/assets/placeholder.png"
+        ).read_bytes()
+        fake_read_material = Mock(return_value=image)
+        line = "批次号：20320229-753"
+        items = [{"text": line, "bbox": None, "confidence": 0.96}]
+        with patch.object(OCRExtractor, "_run_ocr", return_value=([line], items)) as ocr:
+            result = extract(context, fake_read_material)
+        fake_read_material.assert_called_once_with("mat_001")
+        ocr.assert_called_once()
 
         # 结构检查
         self.assertIn("schema_version", result)
@@ -242,8 +233,15 @@ class TestRunExtractIntegration(unittest.TestCase):
         # unit_id 正确传递
         self.assertEqual(result["unit_id"], "unit_test_001")
 
-        # execution_status 合法
-        self.assertIn(result["execution_status"], ("completed", "error"))
+        self.assertEqual(result["execution_status"], "completed")
+        (batch,) = [fact for fact in result["facts"] if fact["key"] == "batch_number"]
+        self.assertEqual(batch["status"], "observed")
+        self.assertEqual(batch["value"], "20320229-753")
+        self.assertTrue(batch["evidence_refs"])
+        by_id = {item["evidence_id"]: item for item in result["evidence"]}
+        for ref in batch["evidence_refs"]:
+            self.assertEqual(by_id[ref]["material_id"], "mat_001")
+            self.assertEqual(by_id[ref]["page"], 1)
 
     def test_extract_handles_no_materials(self):
         """无材料时返回 completed + not_submitted"""
