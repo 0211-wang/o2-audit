@@ -27,3 +27,7 @@ jobs:
         run: |
           python -B -m unittest discover -s tests -p test_offline.py -v
           python -B -m unittest discover -s tests -p test_r014_contract.py -v
+      - name: Check evidence prototype and legacy fixtures
+        run: |
+          python -B test_stage1.py
+          python -B test_stage4_facts.py -v

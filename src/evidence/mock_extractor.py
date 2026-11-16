@@ -1,6 +1,5 @@
 from typing import Callable, Dict, Any
 from .types import (
-    Fact, Evidence, BResult,
     FACT_STATUS_OBSERVED, FACT_STATUS_UNREADABLE,
     EXECUTION_COMPLETED, EXECUTION_ERROR
 )
@@ -12,44 +11,16 @@ def _build_result(
     evidence: list,
     execution_status: str = EXECUTION_COMPLETED,
 ) -> dict:
-    """把 context + facts + evidence 组装成 BResult dict"""
+    """保留阶段 1 夹具的字段和证据格式。"""
     material_id = context.get("material_id", "unknown")
     page_index = context.get("page_index", 0)
-
-    # 填充 material_id 和 page
-    for ev in evidence:
-        ev["material_id"] = material_id
-        ev["page"] = page_index
-
-    bresult = BResult(
-        execution_status=execution_status,
-        facts=[Fact(**f) for f in facts],
-        evidence=[Evidence(**ev) for ev in evidence],
-    )
-
-    # 转成 dict 方便序列化
     return {
-        "schema_version": bresult.schema_version,
-        "execution_status": bresult.execution_status,
-        "facts": [
-            {
-                "fact_id": f.fact_id,
-                "name": f.name,
-                "status": f.status,
-                "value": f.value,
-                "evidence_refs": f.evidence_refs,
-            }
-            for f in bresult.facts
-        ],
+        "schema_version": "team-0.2",
+        "execution_status": execution_status,
+        "facts": facts,
         "evidence": [
-            {
-                "evidence_id": e.evidence_id,
-                "material_id": e.material_id,
-                "page": e.page,
-                "bbox": e.bbox,
-                "text": e.text,
-            }
-            for e in bresult.evidence
+            {**entry, "material_id": material_id, "page": page_index}
+            for entry in evidence
         ],
     }
 
