@@ -1,4 +1,4 @@
-"""A-side rule judge for the O2 audit pipeline (team-0.2 contract).
+﻿"""A-side rule judge for the O2 audit pipeline (team-0.2 contract).
 
 The pipeline calls ``judge(context, b_result, artifact)`` and expects an AResult
 dict. ``artifact["rule"]`` carries the frozen rule text and version, and
@@ -96,7 +96,7 @@ def check_batch_number(value) -> tuple[bool, str, str]:
     )
 
 
-def _judge_r014(context, facts_by_name, evidence_ids):
+def _judge_r014(context, facts_by_name, evidence_index):
     facts = facts_by_name.get("batch_number") or []
     if not facts:
         return _decision(
@@ -105,7 +105,7 @@ def _judge_r014(context, facts_by_name, evidence_ids):
         )
 
     # The decision is a function of the fact *set*, never of material order.
-    refs = _evidence_refs(facts, evidence_ids)
+    refs = _evidence_refs(facts, evidence_index)
     observed = [
         normalize_text(fact.get("value"))
         for fact in facts
@@ -179,18 +179,29 @@ def _facts_by_name(b_result):
     return grouped
 
 
-def _evidence_refs(facts, evidence_ids):
+def _evidence_refs(facts, evidence_index):
     """Keep only references that really exist in this unit's B evidence.
 
-    Sorted and de-duplicated so two orderings of the same materials produce the
-    same reference list.
+    Sorted by the evidence's own material/page/text rather than by ID, because
+    B numbers evidence in material order: sorting by ID would let the order of
+    the photos leak into the output.
     """
     refs = set()
     for fact in facts:
         for ref in fact.get("evidence_refs") or []:
-            if isinstance(ref, str) and ref in evidence_ids:
+            if isinstance(ref, str) and ref in evidence_index:
                 refs.add(ref)
-    return sorted(refs)
+
+    def sort_key(ref):
+        item = evidence_index[ref]
+        return (
+            str(item.get("material_id") or ""),
+            item.get("page") or 0,
+            str(item.get("evidence_text") or ""),
+            ref,
+        )
+
+    return sorted(refs, key=sort_key)
 
 
 def _decision(verdict, applicability, reason_code, reason, evidence_refs):
@@ -257,10 +268,10 @@ def judge(context, b_result, artifact):
     if handler is None:
         return _error_result(unit_id, "rule_not_implemented", f"{rule_id} 的判定尚未实现。")
 
-    evidence_ids = {
-        item.get("evidence_id")
+    evidence_index = {
+        item["evidence_id"]: item
         for item in b_result.get("evidence") or []
-        if isinstance(item, dict)
+        if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
     }
-    decision = handler(context, _facts_by_name(b_result), evidence_ids)
+    decision = handler(context, _facts_by_name(b_result), evidence_index)
     return _ar_result(unit_id, rule_id, decision)

@@ -55,7 +55,7 @@ a_result = judge(context, b_result, artifact)
 两条工程约束：
 
 1. **不覆盖**：原先按事实名建字典，后到的同名事实会覆盖先到的，交换照片顺序即可让结论翻转；现在按名字分组保留全部事实。
-2. **输出稳定**：`evidence_refs` 去重后排序，冲突原因里的值也排序，所以同一批材料的任意排列产生**逐字节相同**的 AResult。
+2. **输出稳定**：`evidence_refs` 去重后按证据自身的 **材料 ID → 源页 → 原文** 排序（不能按 evidence_id 排，B 是按材料顺序编号的，按 ID 排等于把照片顺序漏进结果），冲突原因里的值也排序，所以同一批材料的任意排列产生**逐字节相同**的 AResult。
 
 ## 4. reason_code 词表
 
@@ -92,8 +92,9 @@ a_result = judge(context, b_result, artifact)
 python -B -m unittest tests.test_team_a -v
 ```
 
-- 30 个用例全过（1 个需要 `O2_OFFICIAL_DIR`，设置后一并运行）；
-- `MultiMaterialOrderTests` 对两图、三图做全排列，断言 AResult 逐字节相同，覆盖"交换照片顺序导致 pass/reject 翻转"的回归；
+- 32 个 A 侧用例全过（其中 3 个需要 `O2_OFFICIAL_DIR`，设置后一并运行）；
+- `MultiMaterialOrderTests` 对两图、三图做全排列，断言 AResult 逐字节相同；
+- `PhotoOrderPipelineTests` 走 C 的真实流水线（B 的真实抽取器 + 官方校验器），只交换两张图的顺序，断言 `label` / `reason_code` / `reason` / `evidence` 完全一致；
 - 其中的 `PublishedValidatorTests` 用官方 `02_协议与评分/校验工具` 的 `contracts.py` + `output.schema.json` 校验由 AResult 组装出的预测，确认能过正式契约。
 
 ## 7. 后续 60 条的推进顺序
