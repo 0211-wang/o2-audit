@@ -41,7 +41,11 @@ def prepare(official, out, mode):
         if len(contexts) != 4:
             raise ValueError("Expected the four R014 inputs from official protocol 1.3.1")
         asset_root = data
-        config = {"mode": "team", "extractor": "team_b:extract", "judge": "team_a:judge"}
+        config = {
+            "mode": "team",
+            "extractor": "src.evidence.ocr_extractor:extract",
+            "judge": "team_a:judge",
+        }
 
     for context in contexts:
         issues = protocol.input_errors(context)
