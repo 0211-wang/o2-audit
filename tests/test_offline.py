@@ -22,6 +22,7 @@ class CContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.r014_cases = json.loads((FIXTURES / "r014" / "cases.json").read_text(encoding="utf-8"))
         cls.state_cases = json.loads((FIXTURES / "states.json").read_text(encoding="utf-8"))
+        cls.b001_cases = json.loads((FIXTURES / "b001" / "cases.json").read_text(encoding="utf-8"))
 
     def test_mock_fixtures_follow_the_internal_contract(self):
         extract, judge = load_mocks(PROJECT)
@@ -50,6 +51,43 @@ class CContractTests(unittest.TestCase):
                 self.assertEqual(judged["applicability"], expected["applicability"])
                 self.assertEqual(judged["reason_code"], expected["reason_code"])
                 self.assertEqual(_official_evidence(context, extracted, judged), expected["evidence"])
+
+    def test_b001_fixture_objects_relations_and_evidence(self):
+        endpoints = {
+            "label_on_carrier": ("label", {"package", "tag"}),
+            "tag_attached_to_package": ("tag", {"package"}),
+        }
+        for case in self.b001_cases:
+            with self.subTest(case=case["name"]):
+                context = case["context"]
+                unit_id = context["audit_unit_id"]
+                extracted = _adapter_result("extract", case["b_result"], unit_id)
+                judged = _adapter_result("judge", case["a_result"], unit_id)
+                evidence_ids = {item["evidence_id"] for item in extracted["evidence"]}
+                kinds = {item["object_id"]: item["kind"] for item in extracted["objects"]}
+                self.assertEqual(len(kinds), len(extracted["objects"]))
+                for fact in extracted["facts"]:
+                    self.assertIn(fact["object_id"], kinds)
+                for relation in extracted["relations"]:
+                    source, targets = endpoints[relation["kind"]]
+                    self.assertEqual(kinds.get(relation["from_object_id"]), source)
+                    self.assertIn(kinds.get(relation["to_object_id"]), targets)
+                    self.assertIn(relation["status"], ("observed", "absent", "unknown"))
+                for field in ("facts", "objects", "relations"):
+                    for item in extracted[field]:
+                        for ref in item["evidence_refs"]:
+                            self.assertIsInstance(ref, str)
+                            self.assertIn(ref, evidence_ids)
+                self.assertEqual(
+                    {
+                        "execution_status": judged["execution_status"],
+                        "label": judged["verdict"],
+                        "applicability": judged["applicability"],
+                        "reason_code": judged["reason_code"],
+                        "evidence": _official_evidence(context, extracted, judged),
+                    },
+                    case["expected"],
+                )
 
     def test_rejects_wrong_unit_and_missing_result_array(self):
         case = self.r014_cases[0]
