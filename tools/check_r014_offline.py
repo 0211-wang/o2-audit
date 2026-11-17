@@ -23,14 +23,14 @@ def main():
 
     scope = "A/B/C chain (simulated OCR)." if has_judge else "components only (team_a.py is absent)."
     print(f"R014 scope: {scope}", flush=True)
-    patterns = ["test_offline.py", "test_r014_contract.py"]
+    patterns = ["test_offline.py", "test_r014_contract.py", "test_b001_contract.py"]
     if has_judge:
         tests = PROJECT / "tests"
         if not (tests / "test_r014_team_chain.py").is_file() or not any(tests.glob("test_team_a*.py")):
             parser.exit(1, "R014 judge or team chain tests are missing.\n")
         patterns.extend(["test_team_a*.py", "test_r014_team_chain.py"])
     if os.environ.get("O2_OFFICIAL_DIR"):
-        patterns.append("test_pipeline.py")
+        patterns.extend(["test_pipeline.py", "test_annotation.py"])
     else:
         print("Official protocol checks need O2_OFFICIAL_DIR.", flush=True)
 

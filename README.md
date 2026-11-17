@@ -1,6 +1,6 @@
 # O2 商品审核官
 
-当前联调范围是 R014。`build`、`infer`、产物哈希和逐单元 trace 由 C 维护。三人可从同一版 `main` 分别开发，用共享夹具检查接口，在合并候选上验证真实链路。
+R014 使用共享联调检查。B001 正在接入对象关系和标注。C 维护 `build`、`infer`、`annotate`、产物哈希和逐单元 trace。三人从同一版 `main` 分别开发，用共享夹具检查接口，在合并候选上验证真实链路。
 
 ## 1. 安装与共享测试
 
@@ -73,7 +73,7 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 - `artifact_manifest.json` 按规则 ID 和版本记录真实 policy 文件及 SHA-256，`infer` 在运行前重新核对文件摘要。A 的判断函数收到该 policy 的规则与配置。
 - `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
 - 当前产物哈希覆盖规则和配置。联调时记录 A、B 的代码提交及模型配置，正式发布还需冻结适配器代码和运行环境。依赖锁在 macOS ARM64、Python 3.11 上实测，Windows 和 Linux 的安装验证留到对应机器上。
-- `annotate`、`iterate`、`evaluate` 和产品验收属于后续里程碑。
+- `annotate` 的命令和输出校验见第 6 节。`iterate`、`evaluate` 和产品验收属于后续里程碑。
 
 ## 5. 合并流程
 
@@ -83,3 +83,17 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 4. B001 先由三人核对 [合成关系夹具](tests/fixtures/contracts/b001/)。离线检查覆盖对象引用、关系方向和官方证据映射。A 按对象归属开发双版本判定，B 实现对象、关系和定位，C 接运行时引用校验、双版本产物选择和官方 `annotate`。共享关系格式以 v1.1 的 `objects[]`、`relations[]` 和 `facts[].object_id` 为准。
 
 仓库管理员可给 `main` 开启 PR 合并限制，并把 **R014 offline tests / offline-tests** 设为必过检查。
+
+## 6. B001 与标注对接
+
+B001 的 BResult 交给 A 前检查 v1.1 的对象、关系方向、事实归属和证据引用。没有确认到的对象或关系用空数组或适当的关系状态。Stage 7 的关系字典需要先实现 v1.1 的对象与关系数组，才能接入 B001。共享夹具中的 `certificate_no` 和原因码由 A、B、C 核对后用于真实联调。
+
+`annotate` 与 `infer` 使用同一个已构建的产物目录。完成 B 侧实现后，在构建配置中加入 `"annotator": "src.evidence.annotate_extractor:annotate"`。函数签名为 `annotate(context, target, read_material)`，返回 `value`、`status` 和 `bbox`。`target` 原样提供官方指令及源页，`read_material(target["material_id"])` 返回目标材料字节。审核链从整单元材料计算官方 `label`。
+
+```bash
+python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifacts BUILD_DIR --out ANNOTATIONS_JSONL
+```
+
+命令校验输入任务、目标、材料与精确源页，以及输出的八个官方字段。目标失败写入 `<out>.trace.jsonl`，其余目标继续。存在失败时命令返回非零，已经通过校验的标注仍会写入输出。没有 B 侧标注入口时，诊断写明配置或加载失败。
+
+M3 最终验收需由实际 A/B 实现跑公开数据。90 mm 附签在 3.0 应为 `pass`、3.1 应为 `reject`，79 mm 两版均应为 `pass`。三个公开标注目标使用官方 `validate_annotations.py` 在独立进程对照参考，核对值及类型、状态、整条规则的标签、材料、源页和 `IoU≥0.5`。

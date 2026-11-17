@@ -1,4 +1,4 @@
-"""O2 C-side CLI for the R014 build and infer milestone."""
+"""O2 official execution adapters."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from src.annotation import run_annotations
 from src.artifacts import build, load_artifacts
 from src.pipeline import AuditPipeline
 from src.protocol import Protocol
@@ -99,6 +100,23 @@ def _infer(args, protocol):
     return int(bool(unresolved))
 
 
+def _annotate(args, protocol):
+    output = args.out
+    trace_path = output.with_name(output.name + ".trace.jsonl")
+    _reject_overwrite(output, trace_path, args.artifacts)
+    artifacts = load_artifacts(args.artifacts, protocol)
+    rows, traces = run_annotations(args.input, args.targets, artifacts, protocol, PROJECT_DIR)
+    _write_run(output, trace_path, rows, traces)
+    failures = len(traces) - len(rows)
+    print(
+        json.dumps(
+            {"targets": len(traces), "annotations": len(rows), "execution_errors": failures, "trace": str(trace_path)},
+            ensure_ascii=False,
+        )
+    )
+    return int(bool(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--official-dir", type=Path, default=os.environ.get("O2_OFFICIAL_DIR"))
@@ -109,6 +127,9 @@ def main():
     infer_command = commands.add_parser("infer", help="Run the A/B adapters and write official predictions")
     for name in ("input", "artifacts", "out"):
         infer_command.add_argument(f"--{name}", type=Path, required=True)
+    annotate_command = commands.add_parser("annotate", help="Extract annotation targets using the active rule artifacts")
+    for name in ("input", "targets", "artifacts", "out"):
+        annotate_command.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     if args.official_dir is None:
         parser.error("Set O2_OFFICIAL_DIR or pass --official-dir before the subcommand")
@@ -119,6 +140,8 @@ def main():
             build(args.rules, args.config, args.out, protocol)
             print(args.out / "artifact_manifest.json")
             return 0
+        if args.command == "annotate":
+            return _annotate(args, protocol)
         return _infer(args, protocol)
     except (OSError, ValueError) as exc:
         print(f"o2: {exc}", file=sys.stderr)
