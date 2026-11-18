@@ -9,6 +9,7 @@ from pathlib import Path
 
 from src.annotation import run_annotations
 from src.artifacts import build, load_artifacts
+from src.evaluation import DEFAULT_PLUGINS, evaluate_command
 from src.pipeline import AuditPipeline
 from src.protocol import Protocol
 
@@ -130,6 +131,12 @@ def main():
     annotate_command = commands.add_parser("annotate", help="Extract annotation targets using the active rule artifacts")
     for name in ("input", "targets", "artifacts", "out"):
         annotate_command.add_argument(f"--{name}", type=Path, required=True)
+    evaluate = commands.add_parser("evaluate", help="Run registered evaluation plugins on a frozen input set")
+    evaluate.add_argument("--plugin", action="append", required=True, help="Registered plugin ID (repeatable)")
+    for name in ("inputs", "outputs", "references", "out"):
+        evaluate.add_argument(f"--{name}", type=Path, required=True)
+    evaluate.add_argument("--plugin-dir", type=Path, default=DEFAULT_PLUGINS)
+    evaluate.add_argument("--baseline-outputs", type=Path, help="Earlier predictions for the same tasks")
     args = parser.parse_args()
     if args.official_dir is None:
         parser.error("Set O2_OFFICIAL_DIR or pass --official-dir before the subcommand")
@@ -142,6 +149,8 @@ def main():
             return 0
         if args.command == "annotate":
             return _annotate(args, protocol)
+        if args.command == "evaluate":
+            return evaluate_command(args, protocol)
         return _infer(args, protocol)
     except (OSError, ValueError) as exc:
         print(f"o2: {exc}", file=sys.stderr)

@@ -23,7 +23,7 @@ def main():
 
     scope = "A/B/C chain (simulated OCR)." if has_judge else "components only (team_a.py is absent)."
     print(f"R014 scope: {scope}", flush=True)
-    patterns = ["test_offline.py", "test_r014_contract.py", "test_b001_contract.py"]
+    patterns = ["test_offline.py", "test_r014_contract.py", "test_b001_contract.py", "test_evaluation.py"]
     if has_judge:
         tests = PROJECT / "tests"
         if not (tests / "test_r014_team_chain.py").is_file() or not any(tests.glob("test_team_a*.py")):

@@ -73,7 +73,7 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 - `artifact_manifest.json` 按规则 ID 和版本记录真实 policy 文件及 SHA-256，`infer` 在运行前重新核对文件摘要。A 的判断函数收到该 policy 的规则与配置。
 - `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
 - 当前产物哈希覆盖规则和配置。联调时记录 A、B 的代码提交及模型配置，正式发布还需冻结适配器代码和运行环境。依赖锁在 macOS ARM64、Python 3.11 上实测，Windows 和 Linux 的安装验证留到对应机器上。
-- `annotate` 的命令和输出校验见第 6 节。`iterate`、`evaluate` 和产品验收属于后续里程碑。
+- `annotate` 和 `evaluate` 的命令见第 6、7 节。`iterate` 和产品验收属于后续里程碑。
 
 ## 5. 合并流程
 
@@ -97,3 +97,18 @@ python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifact
 命令校验输入任务、目标、材料与精确源页，以及输出的八个官方字段。目标失败写入 `<out>.trace.jsonl`，其余目标继续。存在失败时命令返回非零，已经通过校验的标注仍会写入输出。没有 B 侧标注入口时，诊断写明配置或加载失败。
 
 M3 最终验收需由实际 A/B 实现跑公开数据。90 mm 附签在 3.0 应为 `pass`、3.1 应为 `reject`，79 mm 两版均应为 `pass`。三个公开标注目标使用官方 `validate_annotations.py` 在独立进程对照参考，核对值及类型、状态、整条规则的标签、材料、源页和 `IoU≥0.5`。
+
+## 7. 结论质量评估
+
+在设置了 `O2_OFFICIAL_DIR` 的环境中传入同一批审核任务、预测和公开自评参考。下面的命令使用官方参考预测核对评分算法。评估团队实现时，将 `--outputs` 替换为本次 `infer` 的输出，并使用新的报告路径。
+
+```bash
+dev_data="$O2_OFFICIAL_DIR/03_公开开发集"
+python -B app.py evaluate --plugin quality --inputs "$dev_data/inputs/audit_inputs.jsonl" --outputs "$dev_data/reference_predictions.jsonl" --references "$dev_data/references/audit_gold.jsonl" --out runs/quality-reference.json
+```
+
+`quality` 调用官方 1.3.1 `quality.metric`，按预定单元统计联合正确率、机审率和 Q。报告列出每个单元的规则版本、正确性、缺失或非法等状态。加 `--baseline-outputs 旧预测.jsonl` 后，`metrics.comparison` 汇总修复、新增错误与正确性未变数量，`diagnostics[].change` 可回查具体单元。两份预测均按同一套任务、规则版本和参考核对。
+
+每个插件在 `plugins/<插件ID>.json` 注册，也可用 `--plugin-dir` 指定另一注册目录。清单字段见 [quality.json](plugins/quality.json)，入口签名为 `evaluate(inputs, outputs, references, context)`。设置 `"enabled": false` 跳过调用。重复传入 `--plugin` 时，各插件独立执行，批量结果保存在 `reports`。任何插件失败都会留下错误报告并使批次返回非零。
+
+本地运行器为每个插件创建独立进程和临时工作目录，传入 JSON 副本并检测输入改动。可用 `PLUGIN_TIMEOUT_SECONDS` 设置本次调用时限。需要限制文件系统权限或网络访问时，由评测环境提供只读挂载等操作系统级隔离。正式评测标签由组织方保管。B 的证据内容插件待注册验收。
