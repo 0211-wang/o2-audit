@@ -104,3 +104,26 @@ py -3 -B -m unittest discover -s tests -p 'test_team_a*.py' -v
 ```
 
 覆盖：`tests/test_team_a_b001.py`（B001 六项 + 版本隔离）、`tests/test_team_a.py`（R014）、`tests/test_team_a_pipeline.py`（真实 pipeline 顺序回归）。
+
+## 8. 流水线现状（2026-11-22 实测，需要 B/C 修）
+
+用一个「包装图 + 证明图」的假 OCR 走了一遍 `AuditPipeline`（`mode=team`、`extractor=tests.team_b_stub:extract`、`judge=team_a:judge`）：
+
+```
+execution_status = completed
+label            = ambiguous
+applicability    = applicable
+reason_code      = b001_model_unknown
+official validator: []
+```
+
+结论：A 侧的输出能过官方校验器，但**当前流水线接的 `src/evidence/ocr_extractor.py` 只发 `batch_number` 一个事实**，不发 `model` / `material_number` / `void_mark` / 三个关系，所以任何 B001 单元都会稳定落到 `ambiguous`。
+
+要做的事（B 侧）：把 `src/evidence/ocr_stage7.py:extract` 包成流水线签名（`extract(context, read_material)`）并让 config 指过去，同时补齐 `certificate_no`、`covered_models`；`package_longest_edge_mm` 走申报字段，不需要抽。
+
+## 9. 边界与已知近似
+
+- `void_mark` 是页级判定：同页既有作废标签又有有效标签时会一起作废，需要 B 按标签对象发事实才能精确。
+- 证明侧若同一份文件多页分别给出不同有效期，按第 5 项判冲突；这是规则字面口径，若实际材料是「续期」需要老师澄清。
+- `review_date` 缺失时第 4 项判 unknown（`b001_review_date_unknown`），不按当天日期替代。
+
