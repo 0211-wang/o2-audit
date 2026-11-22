@@ -33,25 +33,32 @@ import re
 from typing import Optional
 
 from .types import (
+    FACT_STATUS_ABSENT,
     FACT_STATUS_OBSERVED,
     FACT_STATUS_UNREADABLE,
     FACT_STATUS_UNKNOWN,
 )
 
 _OBSERVED = FACT_STATUS_OBSERVED
+_ABSENT = FACT_STATUS_ABSENT
 _UNREADABLE = FACT_STATUS_UNREADABLE
 _UNKNOWN = FACT_STATUS_UNKNOWN
 
 # ---------------------------------------------------------------------------
 # Field patterns — 兼容型号 / 旧型号 MUST be tested before 型号 (substring).
+# The value group must not start with a colon: ``\S+`` alone lets the regex
+# backtrack into "：" itself when no value follows the keyword
+# ("型号：" alone would yield value="：" instead of no match).
 # ---------------------------------------------------------------------------
 
-_COMPAT_MODEL = re.compile(r"兼容型号\s*[:：]?\s*(?P<value>\S+)")
-_OLD_MODEL = re.compile(r"(?:旧型号|原型号)\s*[:：]?\s*(?P<value>\S+)")
-_COVERED_MODEL = re.compile(r"覆盖型号\s*[:：]?\s*(?P<value>\S+)")
-_MODEL = re.compile(r"(?:型号|Model|MODEL)\s*[:：]?\s*(?P<value>\S+)")
+_VALUE = r"(?P<value>[^\s:：]\S*)"
+
+_COMPAT_MODEL = re.compile(r"兼容型号\s*[:：]?\s*" + _VALUE)
+_OLD_MODEL = re.compile(r"(?:旧型号|原型号)\s*[:：]?\s*" + _VALUE)
+_COVERED_MODEL = re.compile(r"覆盖型号\s*[:：]?\s*" + _VALUE)
+_MODEL = re.compile(r"(?:型号|Model|MODEL)\s*[:：]?\s*" + _VALUE)
 _MATERIAL_NUMBER = re.compile(
-    r"(?:材料编号|材料号|Material\s*No\.?|Material)\s*[:：]?\s*(?P<value>\S+)",
+    r"(?:材料编号|材料号|Material\s*No\.?|Material)\s*[:：]?\s*" + _VALUE,
     re.IGNORECASE,
 )
 
@@ -125,7 +132,8 @@ def _iter_dates(text: str):
             value = "{y}-{m:02d}-{d:02d}".format(
                 y=match.group("y"), m=int(match.group("m")), d=int(match.group("d"))
             )
-        yield key, value, window[: match.end()].strip()
+        # evidence text keeps the keyword prefix ("有效起始日：2025-01-01")
+        yield key, value, text[idx: idx + len(kw) + match.end()].strip()
         pos = idx + len(kw) + match.end()
 
 
@@ -171,8 +179,20 @@ def _cluster_observations(observations) -> list[list[int]]:
     return clusters
 
 
-def _carrier_value(observations) -> tuple[Optional[str], Optional[int]]:
-    """(value, line_index) — None value means 'cannot tell' (status unknown)."""
+def _carrier_value(observations, role: str) -> tuple[Optional[str], Optional[int]]:
+    """(value, line_index) — None value means 'cannot tell' (status unknown).
+
+    Geometry first (A's §8.8): the material role tells which surface the
+    camera captured — ``tag_photos`` is a shot of a hanging tag (attached_tag),
+    ``package_photos`` is a shot of the outer package surface
+    (outer_package). Keyword lines are only a fallback for materials without
+    a known role; a VLM pass can later replace the fallback without touching
+    the contract.
+    """
+    if role == "tag_photos":
+        return "attached_tag", None
+    if role == "package_photos":
+        return "outer_package", None
     strong = weak = outer = None
     for index, (text, _, _) in enumerate(observations):
         if strong is None and any(kw in text for kw in _CARRIER_STRONG_TAG):
@@ -360,21 +380,40 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
             field_hits.setdefault(number_key, []).append((bbox, eid, owner))
 
     # ---- date facts: longest-first prefixes, split keys (§8.6/§8.9)
-    for line_index, (text, _, _) in enumerate(observations):
+    date_keys_seen: set[str] = set()
+    for line_index, (text, bbox, _) in enumerate(observations):
         owner = cluster_of_line.get(line_index, fallback_object)
         for key, value, source_text in _iter_dates(text):
+            date_keys_seen.add(key)
+            # evidence keeps the keyword prefix and the line's bbox so the
+            # date region stays locatable (IoU-checkable downstream)
             if value is None:
-                eid = make_evidence(source_text, None, None, "日期字段行（值不可读）")
+                eid = make_evidence(source_text, bbox, None, "日期字段行（值不可读）")
                 facts.append({
                     "key": key, "status": _UNREADABLE, "value": None,
                     "object_id": owner, "evidence_refs": [eid],
                 })
             else:
-                eid = make_evidence(source_text, None, None, "日期字段行")
+                eid = make_evidence(source_text, bbox, None, "日期字段行")
                 facts.append({
                     "key": key, "status": _OBSERVED, "value": value,
                     "object_id": owner, "evidence_refs": [eid],
                 })
+
+    # ---- absent: the photo was read completely and clearly, yet the field
+    # is not there (A's §3: "该面没有该字段" → absent; ≠ unreadable).
+    if texts:
+        if role == "certificate_pages":
+            required_keys = ("certificate_no", "covered_models", "valid_from", "valid_to")
+        else:
+            required_keys = ("model", "material_number")
+        for key in required_keys:
+            if key in field_hits or key in date_keys_seen:
+                continue
+            facts.append({
+                "key": key, "status": _ABSENT, "value": None,
+                "object_id": fallback_object, "evidence_refs": [image_eid],
+            })
 
     # ---- void_mark: never filtered out (§8.2), independent fact
     void_hit = None
@@ -408,10 +447,16 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         return
 
     # ---- relation facts folded into facts (§8.1), never a relations dict
-    carrier_value, carrier_index = _carrier_value(observations)
+    carrier_value, carrier_index = _carrier_value(observations, role)
     if carrier_value is None:
         facts.append({
             "key": "carrier", "status": _UNKNOWN, "value": None,
+            "object_id": carrier_id, "evidence_refs": [image_eid],
+        })
+    elif carrier_index is None:
+        # role-driven verdict: the whole photo is the geometric evidence
+        facts.append({
+            "key": "carrier", "status": _OBSERVED, "value": carrier_value,
             "object_id": carrier_id, "evidence_refs": [image_eid],
         })
     else:
@@ -468,6 +513,12 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
             facts.append({
                 "key": "tag_link_visible", "status": _OBSERVED, "value": "true",
                 "object_id": carrier_id, "evidence_refs": [eid],
+            })
+        elif not texts:
+            # nothing readable on the photo: link presence cannot be told
+            facts.append({
+                "key": "tag_link_visible", "status": _UNKNOWN, "value": None,
+                "object_id": carrier_id, "evidence_refs": [image_eid],
             })
         else:
             facts.append({
