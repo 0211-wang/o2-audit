@@ -232,8 +232,13 @@ class FieldExtractionTests(unittest.TestCase):
         self.assertEqual(grouped["carrier"][0]["value"], "attached_tag")
         grouped = facts_by_key(extract_role("package_photos", [line("外包装纸箱")]))
         self.assertEqual(grouped["carrier"][0]["value"], "outer_package")
-        # 角色优先于关键词：外包装照片上的"吊牌"文字不改判载体
+        # C 口径（test_output_mapping）：包装照片里出现强附签关键词 → 照片
+        # 拍到了挂在包装上的附签 → attached_tag（错例 1 的正确修法：
+        # "外包装"字样不得把载体带偏，强附签证据优先）
         grouped = facts_by_key(extract_role("package_photos", [line("吊牌与连接线")]))
+        self.assertEqual(grouped["carrier"][0]["value"], "attached_tag")
+        # 弱关键词不改判包装照片的载体（"外包装标签"= 标签印在外包装上）
+        grouped = facts_by_key(extract_role("package_photos", [line("外包装标签")]))
         self.assertEqual(grouped["carrier"][0]["value"], "outer_package")
         # 未知角色回退到关键词行
         grouped = facts_by_key(extract_role("other_photos", [line("吊牌与连接线")]))
@@ -252,12 +257,14 @@ class FieldExtractionTests(unittest.TestCase):
 
         grouped = facts_by_key(extract_role([line("吊牌用绳系在包装上")]))
         self.assertEqual(grouped["tag_link_visible"][0]["value"], "true")
+        # C 口径: 仅未识别到连接关键词 ≠ 连接不存在 → unknown（不是 false）
         grouped = facts_by_key(extract_role([line("吊牌")]))
-        self.assertEqual(grouped["tag_link_visible"][0]["value"], "false")
+        self.assertEqual(grouped["tag_link_visible"][0]["status"], "unknown")
+        self.assertIsNone(grouped["tag_link_visible"][0]["value"])
         # 角色优先于关键词：附签照片上的"外包装纸箱"字样不改判载体
         grouped = facts_by_key(extract_role([line("外包装纸箱")]))
         self.assertEqual(grouped["carrier"][0]["value"], "attached_tag")
-        self.assertEqual(grouped["tag_link_visible"][0]["value"], "false")
+        self.assertEqual(grouped["tag_link_visible"][0]["status"], "unknown")
 
     def test_tag_link_unknown_when_photo_has_no_readable_text(self):
         extract_empty = extract_full(
@@ -304,13 +311,77 @@ class FieldExtractionTests(unittest.TestCase):
         self.assertIn("有效起始日", item["evidence_text"])
 
     def test_field_value_never_backtracks_into_colon(self):
-        # "型号：" 后面没有值：旧正则会回溯吞掉冒号当 value（"："）——必须不产出事实
-        for text in ("型号：", "材料编号：", "兼容型号：", "旧型号：", "覆盖型号："):
+        # "型号：" 后面没有值：旧正则会回溯吞掉冒号当 value（"："）——
+        # 现在必须发 unreadable（值被遮挡），绝不产出脏值
+        for text, key in (
+            ("型号：", "model"), ("材料编号：", "material_number"),
+            ("兼容型号：", "model_compatible"), ("旧型号：", "old_model"),
+            ("覆盖型号：", "covered_models"),
+        ):
             grouped = facts_by_key(self.extract([line(text)]))
-            for key in ("model", "material_number", "model_compatible", "old_model", "covered_models"):
-                for fact in grouped.get(key, []):
-                    self.assertNotEqual(fact["value"], "：")
-                    self.assertFalse(str(fact["value"]).startswith("："), key)
+            (fact,) = grouped[key]
+            self.assertNotEqual(fact["value"], "：", key)
+            self.assertFalse(str(fact["value"]).startswith("："), key)
+            self.assertEqual(fact["status"], "unreadable", key)
+            self.assertIsNone(fact["value"], key)
+
+    def test_occluded_value_is_unreadable_with_line_bbox(self):
+        # C 口径"遮挡 ≠ 缺失"：字段名在、值被遮挡 → unreadable + 该行 bbox，
+        # 不再同时发 absent
+        bbox = ((0.1, 0.3), (0.7, 0.3), (0.7, 0.4), (0.1, 0.4))
+        extracted = self.extract([line("型号：", box=bbox)])
+        grouped = facts_by_key(extracted)
+        statuses = [f["status"] for f in grouped["model"]]
+        self.assertIn("unreadable", statuses)
+        self.assertNotIn("absent", statuses, "遮挡的字段不得再声明为缺失")
+        (unreadable,) = [f for f in grouped["model"] if f["status"] == "unreadable"]
+        (item,) = [e for e in extracted["evidence"] if e["evidence_id"] == unreadable["evidence_refs"][0]]
+        self.assertEqual(item["bbox"], [0.1, 0.3, 0.7, 0.4], "unreadable 证据必须带遮挡行 bbox")
+
+    def test_absent_still_fires_when_field_name_nowhere(self):
+        # 整张可读、根本没有型号字样 → 才是 absent（≠ 遮挡）
+        grouped = facts_by_key(self.extract([line("材料编号：MAT-1")]))
+        self.assertEqual(grouped["model"][0]["status"], "absent")
+
+    def test_material_number_unreadable_when_occluded(self):
+        grouped = facts_by_key(self.extract([line("材料编号：")]))
+        self.assertEqual(grouped["material_number"][0]["status"], "unreadable")
+
+    def test_tag_attached_to_package_relation_follows_connection(self):
+        # 官方合成口径：连接可见 → observed；连接无法确认 → unknown。
+        # 关系从 tag 对象指向单元里已存在的 package 对象。
+        def extract_unit(tag_lines):
+            context = context_of(photo("pkg_photo", role="package_photos"),
+                                 photo("tag_photo", role="tag_photos"))
+            ocr = Mock(side_effect=[
+                ([line("外包装纸箱")], None),
+                (tag_lines, None),
+            ])
+            return extract_full(context, Mock(return_value=PNG_BYTES), ocr=ocr)
+
+        observed = extract_unit([line("吊牌用绳系在包装上")])
+        relations = [r for r in observed["relations"] if r["kind"] == "tag_attached_to_package"]
+        self.assertEqual(len(relations), 1)
+        kinds = {obj["object_id"]: obj["kind"] for obj in observed["objects"]}
+        self.assertEqual(kinds[relations[0]["from_object_id"]], "tag")
+        self.assertEqual(kinds[relations[0]["to_object_id"]], "package")
+        self.assertEqual(relations[0]["status"], "observed")
+
+        unknown = extract_unit([line("吊牌")])
+        relations = [r for r in unknown["relations"] if r["kind"] == "tag_attached_to_package"]
+        self.assertEqual(len(relations), 1)
+        self.assertEqual(relations[0]["status"], "unknown")
+
+    def test_no_tag_attached_relation_without_package_object(self):
+        # 单元里没有包装照片（发不出 package 对象）→ 宁缺不发悬空关系
+        context = context_of(photo("tag_photo", role="tag_photos"))
+        extracted = extract_full(
+            context, Mock(return_value=PNG_BYTES),
+            ocr=Mock(return_value=([line("吊牌用绳系在包装上")], None)),
+        )
+        kinds = {obj["object_id"]: obj["kind"] for obj in extracted["objects"]}
+        self.assertNotIn("package", set(kinds.values()))
+        self.assertFalse([r for r in extracted["relations"] if r["kind"] == "tag_attached_to_package"])
 
     def test_multiple_photos_keep_all_facts(self):
         context = context_of(photo("photo_a"), photo("photo_b", page=1))

@@ -4,8 +4,12 @@
 Reference: docs/team_a_r014.md §8 (interface decisions, 2026-11-16).
 
 Contract rules implemented here:
-- §8.1  Relations are NOT a separate structure: every relation is folded into
-        ``facts`` as a boolean fact with ``"true"`` / ``"false"`` string values.
+- §8.1  Relational verdicts (same_label / carrier / tag_link_visible) are
+        folded into ``facts`` as boolean facts with ``"true"`` / ``"false"``
+        string values; C's ``relations[]`` layer additionally carries the
+        structural relations (label_on_carrier, tag_attached_to_package —
+        the latter's status follows the connection verdict: observed when
+        the connection is visible, unknown when it cannot be confirmed).
 - §8.1  Only the registered key vocabulary is used (model, material_number,
         valid_from, ...). No ``date`` key (§8.6), no per-rule keys, no
         comparison conclusions (number_match etc. — A computes those).
@@ -61,6 +65,24 @@ _MATERIAL_NUMBER = re.compile(
     r"(?:材料编号|材料号|Material\s*No\.?|Material)\s*[:：]?\s*" + _VALUE,
     re.IGNORECASE,
 )
+
+# Field-name heads: the keyword is on the line but the value regex fails
+# (e.g. "型号：" with the value occluded or cut off). C's B001 口径: this is
+# ``unreadable`` + the occluded line's bbox — NOT ``absent`` (which is only
+# for a fully readable photo where the field name is nowhere to be seen).
+_FIELD_PATTERNS = (
+    ("model_compatible", _COMPAT_MODEL),
+    ("old_model", _OLD_MODEL),
+    ("covered_models", _COVERED_MODEL),
+    ("model", _MODEL),
+)
+_FIELD_HEADS = (
+    ("model_compatible", re.compile(r"兼容型号")),
+    ("old_model", re.compile(r"(?:旧型号|原型号)")),
+    ("covered_models", re.compile(r"覆盖型号")),
+    ("model", re.compile(r"(?:型号|Model|MODEL)")),
+)
+_MATERIAL_HEAD = re.compile(r"(?:材料编号|材料号|Material\s*No\.?|Material)", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------
 # Date keywords — longest-first matching (§8.9). 生产日期 before 生产日.
@@ -182,17 +204,20 @@ def _cluster_observations(observations) -> list[list[int]]:
 def _carrier_value(observations, role: str) -> tuple[Optional[str], Optional[int]]:
     """(value, line_index) — None value means 'cannot tell' (status unknown).
 
-    Geometry first (A's §8.8): the material role tells which surface the
-    camera captured — ``tag_photos`` is a shot of a hanging tag (attached_tag),
-    ``package_photos`` is a shot of the outer package surface
-    (outer_package). Keyword lines are only a fallback for materials without
-    a known role; a VLM pass can later replace the fallback without touching
-    the contract.
+    Priority (C's B001 口径, cf. tests/test_output_mapping.py):
+    1. ``tag_photos`` role: the photo is a shot of the hanging tag itself
+       (attached_tag) — role geometry wins over any wording;
+    2. a strong tag keyword (吊牌/附签/挂签/挂牌) anywhere in the OCR: the
+       photo visibly shows an attached tag — direct evidence beats the
+       "外包装" wording that may simply name the packaging (错例 1: 90mm
+       附签图里出现"外包装"字样不得把载体带偏成 outer_package);
+    3. ``package_photos`` role: the shot is the package surface
+       (outer_package);
+    4. for materials without a known role: outer keywords then weak tag
+       keywords, else unknown (a VLM pass can later replace this fallback).
     """
     if role == "tag_photos":
         return "attached_tag", None
-    if role == "package_photos":
-        return "outer_package", None
     strong = weak = outer = None
     for index, (text, _, _) in enumerate(observations):
         if strong is None and any(kw in text for kw in _CARRIER_STRONG_TAG):
@@ -201,10 +226,12 @@ def _carrier_value(observations, role: str) -> tuple[Optional[str], Optional[int
             weak = index
         if outer is None and any(kw in text for kw in _CARRIER_OUTER):
             outer = index
-    if outer is not None:
-        return "outer_package", outer
     if strong is not None:
         return "attached_tag", strong
+    if role == "package_photos":
+        return "outer_package", None
+    if outer is not None:
+        return "outer_package", outer
     if weak is not None:
         return "attached_tag", weak
     return None, None
@@ -288,6 +315,10 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
             )
             cluster_evidence[label_id] = eid
 
+    # ---- carrier verdict first: the object kind follows it (an attached tag
+    # photo carries a ``tag`` object; anything else a ``package`` object).
+    carrier_value, carrier_index = _carrier_value(observations, role)
+
     # ---- objects (C's B001 contract)
     if role == "certificate_pages":
         object_id = f"{material_id}_certificate"
@@ -297,7 +328,7 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
             "evidence_refs": [image_eid],
         })
     else:
-        carrier_kind = "tag" if role == "tag_photos" else "package"
+        carrier_kind = "tag" if carrier_value == "attached_tag" else "package"
         carrier_id = f"{material_id}_{carrier_kind}"
         if clusters:
             for number, members in enumerate(clusters):
@@ -341,33 +372,45 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         fallback_object = object_id
 
     field_hits: dict[str, list] = {}
+    unreadable_keys: set[str] = set()
 
     # ---- field facts: model family + material/certificate number (multiple per line ok)
+    # A full match (keyword + value) yields ``observed``; a head-only match
+    # (keyword present, value occluded/missing) yields ``unreadable`` with the
+    # occluded line's bbox — C's B001 口径 "遮挡 ≠ 缺失".
     for line_index, (text, bbox, confidence) in enumerate(observations):
         owner = cluster_of_line.get(line_index, fallback_object)
-        if _COMPAT_MODEL.search(text):
-            key, pattern = "model_compatible", _COMPAT_MODEL
-        elif _OLD_MODEL.search(text):
-            key, pattern = "old_model", _OLD_MODEL
-        elif _COVERED_MODEL.search(text):
-            key, pattern = "covered_models", _COVERED_MODEL
-        elif _MODEL.search(text):
-            key, pattern = "model", _MODEL
-        else:
-            key, pattern = None, None
+        key = None
+        match = None
+        for candidate, pattern in _FIELD_PATTERNS:
+            match = pattern.search(text)
+            if match is not None:
+                key = candidate
+                break
+        if key is None:
+            for candidate, head in _FIELD_HEADS:
+                if head.search(text):
+                    key = candidate
+                    break
         if key is not None:
-            value = pattern.search(text).group("value")
             eid = make_evidence(text, bbox, confidence, field_location)
-            facts.append({
-                "key": key, "status": _OBSERVED, "value": value,
-                "object_id": owner, "evidence_refs": [eid],
-            })
-            field_hits.setdefault(key, []).append((bbox, eid, owner))
+            if match is not None:
+                facts.append({
+                    "key": key, "status": _OBSERVED, "value": match.group("value"),
+                    "object_id": owner, "evidence_refs": [eid],
+                })
+                field_hits.setdefault(key, []).append((bbox, eid, owner))
+            else:
+                facts.append({
+                    "key": key, "status": _UNREADABLE, "value": None,
+                    "object_id": owner, "evidence_refs": [eid],
+                })
+                unreadable_keys.add(key)
         if role == "certificate_pages":
-            number_pattern, number_key = _MATERIAL_NUMBER, "certificate_no"
+            number_key = "certificate_no"
         else:
-            number_pattern, number_key = _MATERIAL_NUMBER, "material_number"
-        material = number_pattern.search(text)
+            number_key = "material_number"
+        material = _MATERIAL_NUMBER.search(text)
         if material is not None:
             eid = make_evidence(text, bbox, confidence, field_location)
             facts.append({
@@ -378,6 +421,14 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
                 "evidence_refs": [eid],
             })
             field_hits.setdefault(number_key, []).append((bbox, eid, owner))
+        elif _MATERIAL_HEAD.search(text):
+            # 材料编号字段名在但值不可读（如"材料编号："被裁切）→ unreadable
+            eid = make_evidence(text, bbox, confidence, field_location)
+            facts.append({
+                "key": number_key, "status": _UNREADABLE, "value": None,
+                "object_id": owner, "evidence_refs": [eid],
+            })
+            unreadable_keys.add(number_key)
 
     # ---- date facts: longest-first prefixes, split keys (§8.6/§8.9)
     date_keys_seen: set[str] = set()
@@ -401,14 +452,16 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
                 })
 
     # ---- absent: the photo was read completely and clearly, yet the field
-    # is not there (A's §3: "该面没有该字段" → absent; ≠ unreadable).
+    # is not there (A's §3: "该面没有该字段" → absent; ≠ unreadable — a field
+    # whose name is present but value occluded already emitted ``unreadable``
+    # above and must NOT also be declared absent).
     if texts:
         if role == "certificate_pages":
             required_keys = ("certificate_no", "covered_models", "valid_from", "valid_to")
         else:
             required_keys = ("model", "material_number")
         for key in required_keys:
-            if key in field_hits or key in date_keys_seen:
+            if key in field_hits or key in unreadable_keys or key in date_keys_seen:
                 continue
             facts.append({
                 "key": key, "status": _ABSENT, "value": None,
@@ -446,8 +499,9 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
     if role == "certificate_pages":
         return
 
-    # ---- relation facts folded into facts (§8.1), never a relations dict
-    carrier_value, carrier_index = _carrier_value(observations, role)
+    # ---- relation facts folded into facts (§8.1); the C-side relations[]
+    # entries (label_on_carrier above, tag_attached_to_package below) mirror
+    # them so C's pipeline contract keeps a well-formed relation layer.
     if carrier_value is None:
         facts.append({
             "key": "carrier", "status": _UNKNOWN, "value": None,
@@ -510,18 +564,33 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         if link_hit is not None:
             text, bbox, confidence = observations[link_hit]
             eid = make_evidence(text, bbox, confidence, "连接件可见行")
+            link_status, link_eid = "observed", eid
             facts.append({
                 "key": "tag_link_visible", "status": _OBSERVED, "value": "true",
                 "object_id": carrier_id, "evidence_refs": [eid],
             })
-        elif not texts:
-            # nothing readable on the photo: link presence cannot be told
+        else:
+            # C's B001 口径: 仅"未识别到连接关键词"不能证明连接不存在——
+            # OCR 判定不了拍摄范围是否完整清晰，所以发 unknown（value=null）
+            # 而不是 false。A 的判定器对无可判读连接事实走
+            # b001_tag_link_unknown（ambiguous），只有显式 false 才 reject。
+            link_status, link_eid = "unknown", image_eid
             facts.append({
                 "key": "tag_link_visible", "status": _UNKNOWN, "value": None,
                 "object_id": carrier_id, "evidence_refs": [image_eid],
             })
-        else:
-            facts.append({
-                "key": "tag_link_visible", "status": _OBSERVED, "value": "false",
-                "object_id": carrier_id, "evidence_refs": [image_eid],
+        # tag_attached_to_package follows the connection status (official
+        # synthetic cases: visible connection → observed, occluded → unknown).
+        # The relation needs a package object to point at; units without a
+        # package photo emit no relation rather than a dangling endpoint.
+        package_object = next(
+            (obj for obj in objects if obj.get("kind") == "package"), None
+        )
+        if package_object is not None and package_object["object_id"] != carrier_id:
+            relations.append({
+                "kind": "tag_attached_to_package",
+                "from_object_id": carrier_id,
+                "to_object_id": package_object["object_id"],
+                "status": link_status,
+                "evidence_refs": [link_eid],
             })
