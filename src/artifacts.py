@@ -81,6 +81,22 @@ def _artifact_version(sha256: str) -> str:
     return f"sha256-{sha256}"
 
 
+def rule_config(config: dict, rule_id: str, version: str) -> dict:
+    """Select and freeze the configuration for one rule/version."""
+    overrides = config.get("rule_overrides", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("rule_overrides must be an object")
+    selected = overrides.get(f"{rule_id}@{version}", {})
+    if not isinstance(selected, dict):
+        raise ValueError(f"Invalid rule override for {rule_id}@{version}")
+    effective = {key: value for key, value in config.items() if key != "rule_overrides"}
+    effective.update(selected)
+    if "rule_overrides" in effective:
+        raise ValueError("Nested rule_overrides are not supported")
+    _check_config(effective)
+    return effective
+
+
 def build(rules_path: Path, config_path: Path, out: Path, protocol) -> None:
     """Build per-rule policy files into a new directory and publish the manifest last."""
     if not stat.S_ISREG(_inspect_path(rules_path).st_mode):
@@ -106,7 +122,7 @@ def build(rules_path: Path, config_path: Path, out: Path, protocol) -> None:
         entries = []
         for index, ((rule_id, version), rule) in enumerate(sorted(rules.items()), start=1):
             policy_path = engine / f"{index:06d}.json"
-            policy = _json_bytes({"rule": rule, "config": config})
+            policy = _json_bytes({"rule": rule, "config": rule_config(config, rule_id, version)})
             if len(policy) > _JSON_LIMIT:
                 raise ValueError(f"Policy exceeds 64 MiB for {rule_id}@{version}")
             policy_path.write_bytes(policy)
