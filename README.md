@@ -100,6 +100,8 @@ M3 最终验收需由实际 A/B 实现跑公开数据。90 mm 附签在 3.0 应�
 
 A 的 B001 入口接齐后，可运行 `python -B tools/check_b001_team.py --out runs/b001-team.json`。它用 v1.1 的合成 BResult 调用真实 A 判定和 C 流水线，覆盖双标签、连接可见/未知及 90 mm、79 mm 双版本边界。任一预期不符时返回非零，报告保留实际原因码。真实 OCR 验收继续使用公开图片。
 
+加 `--full-extractor` 后，用合成 OCR 行调用实际 B full 提取器、A 判定和 C 输出映射，报告保留每例的预期、实际结论和故障诊断，可核对 full 入口交接效果。
+
 ## 7. 结论质量评估
 
 在设置了 `O2_OFFICIAL_DIR` 的环境中传入同一批审核任务、预测和公开自评参考。下面的命令使用官方参考预测核对评分算法。评估团队实现时，将 `--outputs` 替换为本次 `infer` 的输出，并使用新的报告路径。
@@ -147,3 +149,37 @@ python -B app.py version --store VERSION_STORE list
 ```
 
 `infer` 和 `annotate` 的 `--artifacts` 可直接指向 `VERSION_STORE`，两者读取同一活动快照并重新核对完整根哈希。`--expected-active` 可在其他操作已经切换版本时拒绝过期请求。发布前仍需同步冻结源码、适配器和运行环境，并由队友在目标环境复现。
+
+## 9. 批量构建、重试与中断恢复
+
+`batch-build` 为每条规则创建持久化任务。规则和生效配置的内容哈希决定任务 ID，同一任务在重复导入和续跑时复用。每次实际构建保存独立 attempt ID、状态、错误原因与单调时钟耗时。导入失败保存原始行号，健康规则继续处理。
+
+```bash
+python -B app.py batch-build --rules RULES_JSONL --config CONFIG_JSON --store BUILD_STORE --out runs/batch-01 --limit 10
+python -B app.py batch-build --rules RULES_JSONL --config CONFIG_JSON --store BUILD_STORE --out runs/batch-02
+python -B app.py batch-status --store BUILD_STORE --batch-id BATCH_ID --status error
+python -B app.py batch-build --rules RULES_JSONL --config CONFIG_JSON --store BUILD_STORE --out runs/batch-03 --retry-failed
+```
+
+`--limit` 在完成指定数量的任务后保存进度。续跑会复核已完成产物的真实摘要，保留原任务和 attempt ID。进程中断后，下一次运行将遗留 running attempt 标记为 interrupted，继续未完成任务。同一存储中已有活动构建进程时，会返回明确提示。失败任务使用 `--retry-failed` 重试，旧尝试记录保留。
+
+批次输出包含可由现有 `infer/annotate` 加载的 manifest、已完成产物和 `batch_report.json`。报告列出全部合法规则的状态及导入错误，`complete` 表示本次构建是否全部完成。任务或导入失败时命令返回非零，健康产物仍可回查。每次导出使用新的 `--out` 目录，`BUILD_STORE` 保留历史和可复用缓存。
+
+构建配置可通过 `rule_overrides` 为指定规则版本选择入口。下面配置在同一批产物中为 B001 使用 full 入口、为 R014 使用最小入口。配置在构建时写入每条 policy。
+
+```json
+{
+  "mode": "team",
+  "extractor": "src.evidence.ocr_full:extract",
+  "judge": "team_a:judge",
+  "rule_overrides": {
+    "R014@3.0": {
+      "extractor": "src.evidence.ocr_extractor:extract"
+    }
+  }
+}
+```
+
+本轮增量根据规则和生效配置选择重建范围，无关规则复用原 policy 哈希。共享能力的传递依赖、正式有效覆盖和 16 项产品操作继续按工程计划验收。构建 completed 表示已生成并复核产物；有效覆盖还要求对应规则的预定单元全部合法完成并有可回查轨迹。
+
+C 将多个内部证据 ID 指向的相同材料、源页、事实和区域合并成一条官方证据，原始引用保存在 trace 的 `evidence_refs` 与 `evidence_sources`。未知证据 ID、错误页和非法框继续返回执行故障。

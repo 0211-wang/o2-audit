@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from importlib import import_module
+import json
 from time import monotonic
 from uuid import uuid4
 
@@ -92,7 +93,15 @@ def _official_evidence(context, extracted, judged, *, index=None):
     refs = judged["evidence_refs"]
     if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in index for ref in refs):
         raise StageError("invalid_evidence_reference")
-    return [index[ref] for ref in refs]
+    evidence = []
+    seen = set()
+    for ref in refs:
+        item = index[ref]
+        identity = json.dumps(item, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        if identity not in seen:
+            evidence.append(item)
+            seen.add(identity)
+    return evidence
 
 
 def _nonblank(value):
@@ -238,13 +247,18 @@ class AuditPipeline:
                 stage, judge(deepcopy(context), deepcopy(extracted), deepcopy(artifact)), unit_id
             )
             stage = "map_output"
+            if evidence_index is None:
+                evidence_index = _evidence_index(context, extracted)
+            evidence = _official_evidence(context, extracted, judged, index=evidence_index)
+            trace["evidence_refs"] = deepcopy(judged["evidence_refs"])
+            trace["evidence_sources"] = {ref: evidence_index[ref] for ref in judged["evidence_refs"]}
             prediction.update(
                 execution_status="completed",
                 label=judged["verdict"],
                 applicability=judged["applicability"],
                 reason_code=judged["reason_code"],
                 reason=judged["reason"],
-                evidence=_official_evidence(context, extracted, judged, index=evidence_index),
+                evidence=evidence,
             )
             issues = self.protocol.prediction_errors(prediction, context, artifact["artifact_version"])
             if issues:

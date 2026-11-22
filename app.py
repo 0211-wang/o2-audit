@@ -10,6 +10,7 @@ from pathlib import Path
 
 from src.annotation import run_annotations
 from src.artifacts import build, load_artifacts
+from src.batch import batch_build, batch_status
 from src.evaluation import DEFAULT_PLUGINS, evaluate_command
 from src.iteration import iterate
 from src.pipeline import AuditPipeline
@@ -154,12 +155,32 @@ def main():
         select = actions.add_parser(action)
         select.add_argument("--sha256", required=True)
         select.add_argument("--expected-active")
+    batch = commands.add_parser("batch-build", help="Build per-rule jobs with persistent retry and recovery")
+    for name in ("rules", "config", "store", "out"):
+        batch.add_argument(f"--{name}", type=Path, required=True)
+    batch.add_argument("--limit", type=int, help="Process this many unfinished jobs, then checkpoint")
+    batch.add_argument("--retry-failed", action="store_true")
+    status = commands.add_parser("batch-status", help="Inspect persistent batch jobs and attempts")
+    status.add_argument("--store", type=Path, required=True)
+    status.add_argument("--batch-id", required=True)
+    status.add_argument("--status", choices=("pending", "running", "completed", "error"))
     args = parser.parse_args()
     if args.official_dir is None:
         parser.error("Set O2_OFFICIAL_DIR or pass --official-dir before the subcommand")
 
     try:
         protocol = Protocol(args.official_dir)
+        if args.command == "batch-build":
+            if args.limit is not None and args.limit < 1:
+                raise ValueError("--limit must be positive")
+            report = batch_build(args, protocol)
+            print(json.dumps({"batch_id": report["batch_id"], "total": report["total"],
+                              "counts": report["counts"], "import_errors": report["import_errors"],
+                              "complete": report["complete"], "run": report["run"]}, ensure_ascii=False))
+            return int(bool(report["import_errors"]) or bool(report["counts"].get("error")))
+        if args.command == "batch-status":
+            print(json.dumps(batch_status(args), ensure_ascii=False))
+            return 0
         if args.command in ("infer", "annotate"):
             args.artifacts = resolve_artifacts(args.artifacts, protocol)
         if args.command == "version":
