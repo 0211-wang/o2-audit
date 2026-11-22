@@ -22,10 +22,10 @@ def line(text, box=((0, 0), (1, 0), (1, 1), (0, 1)), score=0.95):
     return [list(box), text, score]
 
 
-def photo(material_id="photo_main", page=1):
+def photo(material_id="photo_main", page=1, role="package_photos"):
     return {
         "material_id": material_id,
-        "role": "package_photos",
+        "role": role,
         "relative_path": "assets/photo.png",
         "media_type": "image/png",
         "page_index": page,
@@ -82,12 +82,15 @@ class InterfaceContractTests(unittest.TestCase):
 
     def test_relation_facts_are_boolean_string_facts(self):
         grouped = facts_by_key(self.extracted)
-        for key in ("same_label", "carrier", "tag_link_visible", "void_mark"):
+        for key in ("same_label", "tag_link_visible", "void_mark"):
             for fact in grouped.get(key, []):
                 self.assertIn(fact["value"], ("true", "false", None), key)
                 self.assertNotEqual(fact["value"], "unknown")
                 if fact["value"] is None:
                     self.assertIn(fact["status"], ("unknown", "unreadable"))
+        # carrier 是枚举而非布尔命题（A 的 §8.1）
+        for fact in grouped.get("carrier", []):
+            self.assertIn(fact["value"], ("outer_package", "attached_tag", None), "carrier")
 
     def test_field_values_are_raw_strings(self):
         grouped = facts_by_key(self.extracted)
@@ -216,22 +219,98 @@ class FieldExtractionTests(unittest.TestCase):
         for fact in grouped["same_label"]:
             self.assertIn(fact["object_id"], {obj["object_id"] for obj in labels})
 
-    def test_carrier_enum_values(self):
-        grouped = facts_by_key(self.extract([line("吊牌与连接线")]))
+    def test_carrier_is_geometry_driven_by_photo_role(self):
+        # role 是几何信号：拍的是附签 → attached_tag；拍的是外包装面 → outer_package
+        def extract_role(role, lines):
+            return extract_full(
+                context_of(photo(role=role)),
+                Mock(return_value=PNG_BYTES),
+                ocr=Mock(return_value=(lines, None)),
+            )
+
+        grouped = facts_by_key(extract_role("tag_photos", [line("吊牌与连接线")]))
         self.assertEqual(grouped["carrier"][0]["value"], "attached_tag")
-        grouped = facts_by_key(self.extract([line("外包装纸箱")]))
+        grouped = facts_by_key(extract_role("package_photos", [line("外包装纸箱")]))
         self.assertEqual(grouped["carrier"][0]["value"], "outer_package")
-        grouped = facts_by_key(self.extract([line("批次号：20240229-007")]))
+        # 角色优先于关键词：外包装照片上的"吊牌"文字不改判载体
+        grouped = facts_by_key(extract_role("package_photos", [line("吊牌与连接线")]))
+        self.assertEqual(grouped["carrier"][0]["value"], "outer_package")
+        # 未知角色回退到关键词行
+        grouped = facts_by_key(extract_role("other_photos", [line("吊牌与连接线")]))
+        self.assertEqual(grouped["carrier"][0]["value"], "attached_tag")
+        grouped = facts_by_key(extract_role("other_photos", [line("批次号：20240229-007")]))
         self.assertEqual(grouped["carrier"][0]["status"], "unknown")
         self.assertIsNone(grouped["carrier"][0]["value"])
 
     def test_tag_link_only_reported_for_attached_tags(self):
-        grouped = facts_by_key(self.extract([line("吊牌用绳系在包装上")]))
+        def extract_role(lines):
+            return extract_full(
+                context_of(photo(role="tag_photos")),
+                Mock(return_value=PNG_BYTES),
+                ocr=Mock(return_value=(lines, None)),
+            )
+
+        grouped = facts_by_key(extract_role([line("吊牌用绳系在包装上")]))
         self.assertEqual(grouped["tag_link_visible"][0]["value"], "true")
-        grouped = facts_by_key(self.extract([line("吊牌")]))
+        grouped = facts_by_key(extract_role([line("吊牌")]))
         self.assertEqual(grouped["tag_link_visible"][0]["value"], "false")
-        grouped = facts_by_key(self.extract([line("外包装纸箱")]))
-        self.assertNotIn("tag_link_visible", grouped)
+        # 角色优先于关键词：附签照片上的"外包装纸箱"字样不改判载体
+        grouped = facts_by_key(extract_role([line("外包装纸箱")]))
+        self.assertEqual(grouped["carrier"][0]["value"], "attached_tag")
+        self.assertEqual(grouped["tag_link_visible"][0]["value"], "false")
+
+    def test_tag_link_unknown_when_photo_has_no_readable_text(self):
+        extract_empty = extract_full(
+            context_of(photo(role="tag_photos")),
+            Mock(return_value=PNG_BYTES),
+            ocr=Mock(return_value=([], None)),
+        )
+        (fact,) = facts_by_key(extract_empty)["tag_link_visible"]
+        self.assertEqual(fact["status"], "unknown")
+        self.assertIsNone(fact["value"])
+
+    def test_absent_declared_for_missing_required_fields(self):
+        # 照片可读但没有型号/材料编号 → 显式 absent（≠ unreadable）
+        grouped = facts_by_key(self.extract([line("批次号：20240229-007")]))
+        self.assertEqual(grouped["model"][0]["status"], "absent")
+        self.assertIsNone(grouped["model"][0]["value"])
+        self.assertEqual(grouped["material_number"][0]["status"], "absent")
+        # 同图第二张标签只写型号不写材料编号 → 材料编号在两张标签上都缺失
+        grouped = facts_by_key(self.extract([line("型号：TL-530")]))
+        self.assertEqual(grouped["material_number"][0]["status"], "absent")
+        self.assertEqual(grouped["model"][0]["status"], "observed")
+
+    def test_certificate_absent_for_missing_vocabulary(self):
+        def extract_cert(lines):
+            return extract_full(
+                context_of(photo(role="certificate_pages")),
+                Mock(return_value=PNG_BYTES),
+                ocr=Mock(return_value=(lines, None)),
+            )
+
+        grouped = facts_by_key(extract_cert([line("材料编号：QLAB-1")]))
+        self.assertEqual(grouped["certificate_no"][0]["status"], "observed")
+        self.assertEqual(grouped["covered_models"][0]["status"], "absent")
+        self.assertEqual(grouped["valid_from"][0]["status"], "absent")
+        self.assertEqual(grouped["valid_to"][0]["status"], "absent")
+
+    def test_date_evidence_carries_line_bbox(self):
+        bbox = ((0.1, 0.2), (0.6, 0.2), (0.6, 0.3), (0.1, 0.3))
+        extracted = self.extract([line("有效起始日：2025-01-01", box=bbox)])
+        (fact,) = facts_by_key(extracted)["valid_from"]
+        self.assertEqual(fact["status"], "observed")
+        (item,) = [e for e in extracted["evidence"] if e["evidence_id"] == fact["evidence_refs"][0]]
+        self.assertEqual(item["bbox"], [0.1, 0.2, 0.6, 0.3])
+        self.assertIn("有效起始日", item["evidence_text"])
+
+    def test_field_value_never_backtracks_into_colon(self):
+        # "型号：" 后面没有值：旧正则会回溯吞掉冒号当 value（"："）——必须不产出事实
+        for text in ("型号：", "材料编号：", "兼容型号：", "旧型号：", "覆盖型号："):
+            grouped = facts_by_key(self.extract([line(text)]))
+            for key in ("model", "material_number", "model_compatible", "old_model", "covered_models"):
+                for fact in grouped.get(key, []):
+                    self.assertNotEqual(fact["value"], "：")
+                    self.assertFalse(str(fact["value"]).startswith("："), key)
 
     def test_multiple_photos_keep_all_facts(self):
         context = context_of(photo("photo_a"), photo("photo_b", page=1))

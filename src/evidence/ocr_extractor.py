@@ -117,8 +117,8 @@ def _extended_extras(result: dict, context: dict, read_material, ocr) -> dict | 
     their facts/objects/relations into ``result``. Returns an error result if a
     material cannot be processed, else ``None``."""
     for material in context["materials"]:
-        if material.get("role") not in ("certificate_pages", "tag_photos"):
-            continue
+        if material.get("role") == "package_photos":
+            continue  # already handled by the main loop above
         try:
             image_bytes = read_material(material["material_id"])
         except Exception:
