@@ -1010,14 +1010,22 @@ def _judge_b001(context, view, evidence_index, artifact):
             state_refs.extend(label["refs"])
 
     def relation(name):
-        if state_relations is not None:
-            facts = state_relations.get(name) or []
-        else:
+        # B 自己发的关系事实优先（carrier / same_label / tag_link_visible 是抽取阶段
+        # 的观测结论）；只有 B 没发或发了 unknown 时，才用 objects/relations 推。
+        observed = [
+            fact for fact in (facts_by_name.get(name) or [])
+            if fact.get("status") in (FACT_OBSERVED, FACT_UNREADABLE)
+        ]
+        if observed or state_relations is None:
             facts = facts_by_name.get(name) or []
+            refs = _evidence_refs(facts, evidence_index)
+        else:
+            facts = state_relations.get(name) or []
+            refs = sorted(set(state_refs))
         return {
             "facts": facts,
             "unreadable": _has_status(facts, FACT_UNREADABLE),
-            "refs": _evidence_refs(facts, evidence_index) or sorted(set(state_refs)),
+            "refs": refs or sorted(set(state_refs)),
         }
 
     results = [

@@ -579,6 +579,25 @@ class ObjectLayerTests(unittest.TestCase):
         self.assertEqual("ambiguous", result["verdict"], result["reason"])
         self.assertEqual("tag_connection_unknown", result["reason_code"])
 
+    def test_b_side_carrier_fact_wins_over_the_label_endpoint(self):
+        # 同一张图上 B 可能既发 label_on_carrier(label -> package)，又发 carrier 关系
+        # 事实 = attached_tag（图上能看到附签连接线）。抽取阶段的关系事实是 B 的直接
+        # 观测结论，优先级高于从端点类型反推的载体；否则 3.1 的“不得用附签”会漏判。
+        facts = label_facts() + certificate_facts() + [
+            object_fact("carrier", "attached_tag", "pkg", ref="ev-pkg"),
+        ]
+        result = self._judge(version="3.1", size=90, carrier="pkg", facts=facts)
+        self.assertEqual("reject", result["verdict"], result["reason"])
+        self.assertEqual("tag_not_allowed", result["reason_code"])
+
+    def test_package_label_without_a_carrier_fact_ignores_the_threshold(self):
+        facts = label_facts() + certificate_facts() + [
+            object_fact("carrier", "outer_package", "pkg", ref="ev-pkg"),
+        ]
+        result = self._judge(version="3.1", size=90, carrier="pkg", facts=facts)
+        self.assertEqual("pass", result["verdict"], result["reason"])
+        self.assertEqual("requirements_met", result["reason_code"])
+
     def test_a_voided_label_cannot_satisfy_item_one(self):
         result = self._judge(voided=("pkg_label",))
         self.assertEqual("reject", result["verdict"], result["reason"])
