@@ -69,11 +69,16 @@ class InterfaceContractTests(unittest.TestCase):
     def test_result_passes_c_adapter_validation(self):
         _adapter_result("extract", self.extracted, self.context["audit_unit_id"])
 
-    def test_no_relations_or_objects_top_level(self):
-        self.assertNotIn("relations", self.extracted)
-        self.assertNotIn("objects", self.extracted)
-        for forbidden in ("objects", "relations"):
-            self.assertNotIn(forbidden, self.extracted)
+    def test_minimal_output_has_no_objects_or_relations(self):
+        minimal = extract_r014(deepcopy(self.context), Mock(return_value=PNG_BYTES), ocr=Mock(return_value=(deepcopy(self.LINES), None)))
+        self.assertNotIn("relations", minimal)
+        self.assertNotIn("objects", minimal)
+
+    def test_full_output_carries_c_b001_collections(self):
+        # C's pipeline validates objects[]/relations[] for B001 units
+        # (src.pipeline._check_b001_extract); the full entrypoint must emit them.
+        self.assertIsInstance(self.extracted.get("objects"), list)
+        self.assertIsInstance(self.extracted.get("relations"), list)
 
     def test_relation_facts_are_boolean_string_facts(self):
         grouped = facts_by_key(self.extracted)
@@ -182,6 +187,34 @@ class FieldExtractionTests(unittest.TestCase):
         grouped = facts_by_key(self.extract([line("型号：TL-530")]))
         self.assertEqual(grouped["same_label"][0]["status"], "unreadable")
         self.assertIsNone(grouped["same_label"][0]["value"])
+
+    def test_two_labels_in_one_photo_get_separate_objects_and_evidence(self):
+        """同图两张独立标签：各自的对象、各自的证据、事实按标签归属。"""
+        extracted = self.extract([
+            line("型号：TL-530", box=((0.02, 0.02), (0.4, 0.02), (0.4, 0.12), (0.02, 0.12))),
+            line("材料编号：MAT-2024001", box=((0.02, 0.14), (0.4, 0.14), (0.4, 0.24), (0.02, 0.24))),
+            line("型号：TL-999", box=((0.6, 0.6), (0.98, 0.6), (0.98, 0.7), (0.6, 0.7))),
+            line("材料编号：MAT-8888", box=((0.6, 0.72), (0.98, 0.72), (0.98, 0.82), (0.6, 0.82))),
+        ])
+        labels = [obj for obj in extracted["objects"] if obj["kind"] == "label"]
+        self.assertEqual(len(labels), 2)
+        # 每张标签拥有独立的证据行（不是共享整图证据）
+        refs = [obj["evidence_refs"][0] for obj in labels]
+        self.assertEqual(len(set(refs)), 2)
+        for evidence_id in refs:
+            (item,) = [e for e in extracted["evidence"] if e["evidence_id"] == evidence_id]
+            self.assertTrue(item["bbox"], "标签证据必须带自己的 bbox")
+        # 字段事实归属各自所在的标签对象
+        grouped = facts_by_key(extracted)
+        model_owners = {f["value"]: f["object_id"] for f in grouped["model"]}
+        number_owners = {f["value"]: f["object_id"] for f in grouped["material_number"]}
+        self.assertNotEqual(model_owners["TL-530"], model_owners["TL-999"])
+        self.assertEqual(model_owners["TL-530"], number_owners["MAT-2024001"])
+        self.assertEqual(model_owners["TL-999"], number_owners["MAT-8888"])
+        # same_label 按簇判定：每张标签内部字段同簇 → 每簇一条 true
+        self.assertEqual(sorted(f["value"] for f in grouped["same_label"]), ["true", "true"])
+        for fact in grouped["same_label"]:
+            self.assertIn(fact["object_id"], {obj["object_id"] for obj in labels})
 
     def test_carrier_enum_values(self):
         grouped = facts_by_key(self.extract([line("吊牌与连接线")]))

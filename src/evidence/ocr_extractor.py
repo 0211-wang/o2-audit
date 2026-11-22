@@ -112,6 +112,38 @@ def _line_observations(lines, width: int, height: int) -> list[tuple]:
     return observations
 
 
+def _extended_extras(result: dict, context: dict, read_material, ocr) -> dict | None:
+    """OCR the non-package materials (certificate pages, tag photos) and fold
+    their facts/objects/relations into ``result``. Returns an error result if a
+    material cannot be processed, else ``None``."""
+    for material in context["materials"]:
+        if material.get("role") not in ("certificate_pages", "tag_photos"):
+            continue
+        try:
+            image_bytes = read_material(material["material_id"])
+        except Exception:
+            return _error(result["unit_id"], "material_read_failed", "无法读取已提交的证明文件或附签材料。")
+        if not isinstance(image_bytes, bytes):
+            return _error(result["unit_id"], "material_read_failed", "材料读取器未返回图像字节。")
+        size = get_image_size(image_bytes)
+        if size is None:
+            return _error(result["unit_id"], "corrupt_image", "证明文件或附签材料无法完整解码为 PNG 或 JPEG。")
+        try:
+            if ocr is None:
+                ocr = _get_ocr()
+        except ImportError:
+            return _error(result["unit_id"], "ocr_not_configured", "当前环境未安装或无法导入识别器。")
+        except Exception:
+            return _error(result["unit_id"], "ocr_failed", "无法初始化识别器。")
+        try:
+            lines, _ = ocr(image_bytes)
+            observations = _line_observations(lines, *size)
+        except Exception:
+            return _error(result["unit_id"], "ocr_failed", "识别失败或返回了无效结果。")
+        apply_fields(result, material, observations)
+    return None
+
+
 def extract(
     context: dict,
     read_material: Callable[[str], bytes],
@@ -124,8 +156,11 @@ def extract(
     With ``extended=False`` (default) the result stays byte-identical to the
     R014-only contract. With ``extended=True`` the registered field and
     relation vocabulary from ``ocr_fields.py`` is folded into ``facts`` as
-    well (A's interface decision §8.1); enable it through the pipeline config
-    via ``src.evidence.ocr_fields:extract``.
+    well (A's interface decision §8.1), plus the object/relation structures
+    required by C's B001 contract (``src.pipeline._check_b001_extract``):
+    certificate pages and tag photos are OCR'd too, every extended fact
+    carries an ``object_id``. Enable it through the pipeline config via
+    ``src.evidence.ocr_full:extract``.
     """
     unit_id = context["audit_unit_id"]
     photos = [material for material in context["materials"] if material["role"] == "package_photos"]
@@ -138,6 +173,10 @@ def extract(
             "value": None,
             "evidence_refs": [],
         })
+        if extended:
+            error = _extended_extras(result, context, read_material, ocr)
+            if error is not None:
+                return error
         return result
 
     first_observed = None
@@ -198,4 +237,8 @@ def extract(
                 })
         if extended:
             apply_fields(result, photo, _line_observations(lines, *size))
+    if extended:
+        error = _extended_extras(result, context, read_material, ocr)
+        if error is not None:
+            return error
     return result
