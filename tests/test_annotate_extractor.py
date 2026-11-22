@@ -52,7 +52,7 @@ def target(instruction="提取指定材料中的型号完整文本行，包含�
 
 LINES = [
     line("型号：TL-530"),
-    line("材料编号：MAT-2024001"),
+    line("材料编号：QLAB-202401"),
     line("批次号：20240229-007"),
 ]
 
@@ -79,7 +79,24 @@ class AnnotateExtractorTests(unittest.TestCase):
     def test_material_number_instruction(self):
         row = self.run_annotate("提取指定材料中的材料编号完整文本行，包含字段名。不可读时value=null，框选该行或其遮挡区域。")
         self.assertEqual(row["status"], "value")
-        self.assertIn("材料编号:MAT-2024001", row["value"])
+        self.assertIn("材料编号:QLAB-202401", row["value"])
+
+    def test_illegal_material_number_returns_invalid_value_with_full_line(self):
+        lines = [line("材料编号：QLAB-12345")]
+        row = self.run_annotate("提取指定材料中的材料编号完整文本行，包含字段名。不可读时value=null，框选该行或其遮挡区域。", lines=lines)
+        self.assertEqual(row["status"], "invalid_value")
+        self.assertIn("材料编号:QLAB-12345", row["value"])
+        self.assertEqual(row["bbox"], [0.05, 0.1, 0.9, 0.2])
+
+    def test_legal_material_number_is_not_invalid(self):
+        lines = [line("材料编号：QLAB-123456")]
+        row = self.run_annotate("提取指定材料中的材料编号完整文本行。", lines=lines)
+        self.assertEqual(row["status"], "value")
+
+    def test_other_field_not_marked_invalid_when_another_line_is_illegal(self):
+        lines = [line("型号：TL-530"), line("材料编号：QLAB-12O45")]
+        row = self.run_annotate("提取指定材料中的型号完整文本行，包含字段名。", lines=lines)
+        self.assertEqual(row["status"], "value")
 
     def test_covered_model_instruction_wins_over_bare_model(self):
         lines = [line("覆盖型号：EDU-753"), line("型号：TL-530")]
