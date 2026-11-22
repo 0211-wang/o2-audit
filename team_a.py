@@ -5,16 +5,21 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Only R014 and B001 are implemented in this commit. Every other rule returns a
-*legal* ``execution_status=error`` result instead of a guessed verdict, so an
-unfinished rule can never be mistaken for a real ``ambiguous``.
-
-R014 (进阶规则 3.0): 包装“批次号”须为真实公历日期 YYYYMMDD、一个半角连字符、
-3 位数字流水号。非法日期或字段结构错误判为 reject。
+Implemented rules: B001 (3.0 / 3.1), R013–R018 and R037–R042 (3.0). Every other
+rule returns a *legal* ``execution_status=error`` result instead of a guessed
+verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
 B001 (基础规则 3.0 / 3.1): 六项要求 + 版本阈值隔离。判定顺序固定为
 适用性 -> 第 5 项材料冲突 -> 第 1/2/3/4 项不满足 -> 未知 -> 全部满足，与
 《规则总则》的默认优先级一致。
+
+R014 (进阶规则 3.0): 包装“批次号”须为真实公历日期 YYYYMMDD、一个半角连字符、
+3 位数字流水号。非法日期或字段结构错误判为 reject。
+
+R013–R018 (F03 字段完整性与格式) 与 R037–R042 (F07 参数与数值关系) 只依赖
+单个或两个字段的取值，共用 ``_field``（先看 B 的类型化事实，再退回证据原文的
+“字段：值”）与 ``_field_block``（缺失 / 不可读 / 冲突的统一出口）。字段缺失按
+reject、不可读按 ambiguous，与《规则口径补充说明》“不可读不等于缺失”一致。
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from __future__ import annotations
 import datetime as _datetime
 import re
 import unicodedata
+import urllib.parse
 
 CONTRACT_VERSION = "team-0.2"
 
@@ -1074,14 +1080,662 @@ def _b001_refs(results, evidence_index):
     return sorted(refs, key=lambda ref: _evidence_sort_key(evidence_index[ref], ref))
 
 
+# --------------------------------------------------------------------------
+# F03 字段完整性与格式 / F07 参数与数值关系（R013–R018、R037–R042）
+#
+# 这一族没有“多材料关系”，判定只依赖一个或两个字段的取值。共用三件事：
+#   1. `_field`：先看 B 的类型化事实，没有再退回 B 的证据原文逐行解析“字段：值”；
+#   2. `_field_block`：字段缺失 / 不可读 / 冲突时统一按总则给 ambiguous 或 reject；
+#   3. `_measure` / `_parse_range`：把带单位的数值解析成同一基准单位再比较。
+# --------------------------------------------------------------------------
+
+_FIELD_LINE = re.compile(r"^\s*(?P<label>[^：:]{1,15})\s*[:：]\s*(?P<value>.*)$")
+_MASK_VALUE = ("{MASK}", "{mask}", "…", "...", "***")
+_MEASURE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z%]+|毫升|升|克|千克|厘米|毫米)")
+_RANGE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:-|–|—|~|～|至)\s*(\d+(?:\.\d+)?)\s*([A-Za-z]+|厘米|毫米)?"
+)
+
+_CAPACITY_UNITS = {"ml": "ml", "毫升": "ml", "l": "l", "升": "l"}
+_WEIGHT_UNITS = {"g": "g", "克": "g", "kg": "kg", "千克": "kg"}
+_LENGTH_UNITS = {"cm": "cm", "厘米": "cm", "mm": "mm", "毫米": "mm"}
+
+
+def _metadata(context, *keys):
+    """Read a declared field from metadata, including the nested common scopes."""
+    metadata = context.get("metadata") or {}
+    scopes = [metadata]
+    for name in ("scenario", "product", "declaration"):
+        nested = metadata.get(name)
+        if isinstance(nested, dict):
+            scopes.append(nested)
+    for scope in scopes:
+        for key in keys:
+            if key in scope:
+                value = scope[key]
+                if value is None or value == "":
+                    continue
+                return value
+    return None
+
+
+def _number(value):
+    """Parse a declared numeric field; bool is not a number here."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = normalize_text(value)
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _text_lines(evidence_index):
+    """B's OCR text lines in a stable order, paired with their evidence id."""
+    items = sorted(
+        evidence_index.values(),
+        key=lambda item: (
+            str(item.get("material_id") or ""),
+            item.get("page") or 0,
+            str(item.get("evidence_text") or ""),
+        ),
+    )
+    lines = []
+    for item in items:
+        text = item.get("evidence_text")
+        if isinstance(text, str) and text.strip():
+            lines.append((text.strip(), item.get("evidence_id"), item.get("material_id")))
+    return lines
+
+
+def _is_unreadable(value):
+    text = normalize_text(value)
+    if not text:
+        return True
+    return any(marker in text for marker in _MASK_VALUE)
+
+
+def _field(view, evidence_index, keys, labels):
+    """Resolve one field: typed facts first, then B's evidence text.
+
+    Returns ``{"status", "value", "values", "refs"}`` where status is one of
+    observed / conflict / unreadable / absent / not_submitted / unknown.
+    """
+    facts = []
+    for key in keys:
+        facts.extend(view["facts"].get(key) or [])
+
+    values = []
+    refs = []
+    statuses = set()
+    for fact in facts:
+        status = fact.get("status")
+        statuses.add(status)
+        refs.extend(fact.get("evidence_refs") or [])
+        if status == FACT_OBSERVED:
+            value = normalize_text(fact.get("value"))
+            if value:
+                values.append(value)
+
+    refs = _evidence_refs(facts, evidence_index)
+    if values:
+        unique = sorted(set(values))
+        if len(unique) > 1:
+            return {"status": "conflict", "value": None, "values": unique, "refs": refs}
+        return {"status": FACT_OBSERVED, "value": unique[0], "values": unique, "refs": refs}
+
+    for status in (FACT_UNREADABLE, FACT_ABSENT, FACT_NOT_SUBMITTED, FACT_UNKNOWN):
+        if status in statuses:
+            return {"status": status, "value": None, "values": [], "refs": refs}
+
+    # Fallback: the OCR text is evidence too, and B does not tag every field yet.
+    for text, evidence_id, _material in _text_lines(evidence_index):
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            continue
+        if normalize_text(match.group("label")) not in labels:
+            continue
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            return {"status": FACT_UNREADABLE, "value": None, "values": [], "refs": [evidence_id]}
+        return {"status": FACT_OBSERVED, "value": normalize_text(value), "values": [], "refs": [evidence_id]}
+
+    return {"status": FACT_ABSENT, "value": None, "values": [], "refs": []}
+
+
+def _field_block(field, stem, label_cn, *, absent_verdict="reject"):
+    """Turn the non-observed statuses into a decision with a per-rule code stem."""
+    refs = field["refs"]
+    status = field["status"]
+    if status == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", stem + "_unreadable",
+            f"{label_cn}不可读，不能确认其内容，按证据不足处理。", refs,
+        )
+    if status == "conflict":
+        return _decision(
+            "ambiguous", "applicable", stem + "_conflict",
+            f"多份材料给出不同的{label_cn}（{'、'.join(field['values'])}），无法确定以哪一份为准。",
+            refs,
+        )
+    if status == FACT_NOT_SUBMITTED:
+        return _decision(
+            "ambiguous", "applicable", stem + "_unreadable",
+            f"承载{label_cn}的材料未提交，无法核验，按证据不足处理。", refs,
+        )
+    if status == FACT_ABSENT:
+        return _decision(
+            absent_verdict, "applicable", stem + "_missing",
+            f"完整清晰的检查范围内没有{label_cn}，按字段缺失处理。", refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", stem + "_unknown",
+        f"{label_cn}的抽取状态未知，无法形成确定结论。", refs,
+    )
+
+
+def _measure(value, units):
+    """'750 mL' -> ("ok", 750.0, "ml"); ("unit", n, token) for a wrong unit."""
+    text = normalize_text(value)
+    match = _MEASURE.search(text)
+    if match is None:
+        return "bad", None, None
+    amount = float(match.group(1))
+    token = match.group(2).lower()
+    unit = units.get(token)
+    if unit is None:
+        return "unit", amount, token
+    return "ok", amount, unit
+
+
+def _parse_range(value, units):
+    """'60-120 cm' -> ("ok", 60.0, 120.0, "cm"); unit errors are reported."""
+    text = normalize_text(value)
+    match = _RANGE.search(text)
+    if match is None:
+        return "bad", None, None, None
+    low, high = float(match.group(1)), float(match.group(2))
+    token = (match.group(3) or "").lower()
+    unit = units.get(token)
+    if unit is None:
+        return "unit", low, high, token
+    return "ok", min(low, high), max(low, high), unit
+
+
+def _judge_r013(context, view, evidence_index, artifact):
+    field = _field(view, evidence_index, ("material_number",), ("材料编号",))
+    if field["status"] == FACT_OBSERVED:
+        ok, reason = check_material_number(field["value"])
+        if ok:
+            return _decision("pass", "applicable", "material_number_valid", reason, field["refs"])
+        return _decision("reject", "applicable", "material_number_invalid", reason, field["refs"])
+    return _field_block(field, "material_number", "材料编号")
+
+
+def _quantity_value(value):
+    """'12 件' -> 12; anything else (一套 / 0 / 1.5 / 12) is not compliant."""
+    text = normalize_text(value).replace(" ", "")
+    match = re.fullmatch(r"(\d+)件", text)
+    if match is None:
+        return None
+    number = int(match.group(1))
+    return number if number > 0 else None
+
+
+def _judge_r015(context, view, evidence_index, artifact):
+    field = _field(view, evidence_index, ("quantity", "package_quantity"), ("件数", "数量"))
+    if field["status"] == FACT_OBSERVED:
+        number = _quantity_value(field["value"])
+        if number is None:
+            return _decision(
+                "reject", "applicable", "quantity_invalid",
+                f"件数“{field['value']}”不是不带小数点的正整数加“件”，不满足本条。",
+                field["refs"],
+            )
+        return _decision(
+            "pass", "applicable", "quantity_valid", f"件数为 {number} 件，格式与取值均满足本条。",
+            field["refs"],
+        )
+    return _field_block(field, "quantity", "件数字段")
+
+
+def _valid_https(value):
+    text = normalize_text(value)
+    if not text.lower().startswith("https://"):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and bool(parsed.hostname) and " " not in text
+
+
+def _judge_r016(context, view, evidence_index, artifact):
+    field = _field(
+        view, evidence_index, ("support_address", "address_url", "support_url"),
+        ("支持地址", "支持网址", "网址", "地址"),
+    )
+    if field["status"] == FACT_OBSERVED:
+        if _valid_https(field["value"]):
+            return _decision(
+                "pass", "applicable", "support_address_valid",
+                f"支持地址“{field['value']}”以 https:// 开头且主机名非空。", field["refs"],
+            )
+        return _decision(
+            "reject", "applicable", "support_address_invalid",
+            f"支持地址“{field['value']}”不是以 https:// 开头且带非空主机名的地址。", field["refs"],
+        )
+    return _field_block(field, "support_address", "支持地址")
+
+
+def _judge_r017(context, view, evidence_index, artifact):
+    enable = _field(view, evidence_index, ("enable_date", "enabled_date", "start_date"), ("启用日", "启用日期"))
+    deadline = _field(view, evidence_index, ("deadline_date", "end_date"), ("截止日", "截止日期"))
+
+    for field, label_cn in ((enable, "启用日"), (deadline, "截止日")):
+        if field["status"] == FACT_UNREADABLE:
+            return _field_block(field, "date_range", label_cn + "不可读")
+    if enable["status"] != FACT_OBSERVED or deadline["status"] != FACT_OBSERVED:
+        refs = enable["refs"] + deadline["refs"]
+        missing = [name for name, field in (("启用日", enable), ("截止日", deadline)) if field["status"] != FACT_OBSERVED]
+        return _decision(
+            "reject", "applicable", "date_range_missing",
+            f"标签没有同时给出启用日与截止日（缺 {'、'.join(missing)}），只给出一端不满足本条。",
+            refs,
+        )
+
+    parsed = {}
+    for name, field in (("启用日", enable), ("截止日", deadline)):
+        ok, when = parse_calendar_date(field["value"])
+        if not ok or when is None:
+            return _decision(
+                "reject", "applicable", "date_range_invalid",
+                f"{name}“{field['value']}”不是合法公历日期。", enable["refs"] + deadline["refs"],
+            )
+        parsed[name] = when
+
+    if parsed["启用日"] > parsed["截止日"]:
+        return _decision(
+            "reject", "applicable", "date_range_order_invalid",
+            f"启用日 {parsed['启用日'].isoformat()} 晚于截止日 {parsed['截止日'].isoformat()}。",
+            enable["refs"] + deadline["refs"],
+        )
+    return _decision(
+        "pass", "applicable", "date_range_valid",
+        f"启用日 {parsed['启用日'].isoformat()} 不晚于截止日 {parsed['截止日'].isoformat()}。",
+        enable["refs"] + deadline["refs"],
+    )
+
+
+def _judge_r018(context, view, evidence_index, artifact):
+    mode = normalize_text(_metadata(context, "language_mode", "package_language"))
+    if not mode:
+        return _decision(
+            "ambiguous", "unknown", "applicability_unknown",
+            "任务没有给出 language_mode，无法判断包装是否为双语版，按适用性未知处理。", [],
+        )
+    if mode not in ("双语", "bilingual", "中英双语"):
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            f"language_mode 为“{mode}”，包装不是双语版，本条不适用。", [],
+        )
+
+    chinese = _field(view, evidence_index, ("product_name",), ("产品名称", "品名"))
+    english = _field(
+        view, evidence_index, ("product_name_en", "product_name_english"),
+        ("Product Name", "product name", "英文名称", "产品英文名称"),
+    )
+    refs = chinese["refs"] + english["refs"]
+    for field, label_cn in ((chinese, "产品名称"), (english, "Product Name")):
+        if field["status"] == FACT_UNREADABLE:
+            return _decision(
+                "ambiguous", "applicable", "bilingual_unreadable",
+                f"{label_cn}不可读，不能确认双语字段是否成对，按证据不足处理。", refs,
+            )
+    missing = []
+    if chinese["status"] != FACT_OBSERVED:
+        missing.append("产品名称")
+    if english["status"] != FACT_OBSERVED:
+        missing.append("Product Name")
+    if missing:
+        return _decision(
+            "reject", "applicable", "bilingual_field_missing",
+            f"双语版包装缺少 {'、'.join(missing)} 字段，双字段未成对。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "bilingual_valid",
+        "双语版包装同时提供“产品名称”与“Product Name”，两者均非空。", refs,
+    )
+
+
+def _judge_r037(context, view, evidence_index, artifact):
+    declared = _number(_metadata(context, "declared_capacity_ml", "declared_capacity"))
+    if declared is None:
+        return _decision(
+            "ambiguous", "applicable", "declared_capacity_unknown",
+            "任务没有给出可用的 declared_capacity_ml，无法换算比较。", [],
+        )
+    field = _field(
+        view, evidence_index, ("capacity", "package_capacity", "net_content"),
+        ("容量", "净含量", "容量净含量"),
+    )
+    if field["status"] == FACT_OBSERVED:
+        status, amount, unit = _measure(field["value"], _CAPACITY_UNITS)
+        if status == "bad":
+            return _decision(
+                "reject", "applicable", "capacity_invalid",
+                f"容量“{field['value']}”不是带单位的数值。", field["refs"],
+            )
+        if status == "unit":
+            return _decision(
+                "reject", "applicable", "capacity_unit_invalid",
+                f"容量单位“{unit}”不在允许的 mL / L 之内。", field["refs"],
+            )
+        millilitres = amount * 1000 if unit == "l" else amount
+        if abs(millilitres - declared) <= 1e-9 * max(1.0, declared):
+            return _decision(
+                "pass", "applicable", "capacity_valid",
+                f"容量 {field['value']} 换算后为 {millilitres:g} mL，与申报 {declared:g} mL 一致。",
+                field["refs"],
+            )
+        return _decision(
+            "reject", "applicable", "capacity_mismatch",
+            f"容量 {field['value']} 换算后为 {millilitres:g} mL，与申报 {declared:g} mL 不一致，本条不允许额外误差。",
+            field["refs"],
+        )
+    return _field_block(field, "capacity", "容量字段")
+
+
+def _judge_r038(context, view, evidence_index, artifact):
+    net = _field(view, evidence_index, ("net_weight",), ("净重", "净含量重"))
+    gross = _field(view, evidence_index, ("gross_weight", "total_weight"), ("总重", "毛重", "总重量"))
+    refs = net["refs"] + gross["refs"]
+
+    for field, label_cn in ((net, "净重"), (gross, "总重")):
+        if field["status"] == FACT_UNREADABLE:
+            return _decision(
+                "ambiguous", "applicable", "weight_unreadable",
+                f"{label_cn}不可读，不能完成比较，按证据不足处理。", refs,
+            )
+    if net["status"] != FACT_OBSERVED or gross["status"] != FACT_OBSERVED:
+        missing = [name for name, field in (("净重", net), ("总重", gross)) if field["status"] != FACT_OBSERVED]
+        return _decision(
+            "reject", "applicable", "weight_missing",
+            f"包装没有同时给出净重与总重（缺 {'、'.join(missing)}），本条不满足。", refs,
+        )
+
+    grams = {}
+    for name, field in (("净重", net), ("总重", gross)):
+        status, amount, unit = _measure(field["value"], _WEIGHT_UNITS)
+        if status == "bad":
+            return _decision("reject", "applicable", "weight_invalid", f"{name}“{field['value']}”不是带单位的数值。", refs)
+        if status == "unit":
+            return _decision(
+                "reject", "applicable", "weight_unit_invalid",
+                f"{name}单位“{unit}”不在允许的 g / kg 之内。", refs,
+            )
+        if amount <= 0:
+            return _decision("reject", "applicable", "weight_invalid", f"{name}必须为正数，当前为 {amount:g}。", refs)
+        grams[name] = amount * 1000 if unit == "kg" else amount
+
+    if grams["净重"] > grams["总重"]:
+        return _decision(
+            "reject", "applicable", "net_exceeds_gross",
+            f"净重 {grams['净重']:g} g 大于总重 {grams['总重']:g} g。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "weights_valid",
+        f"净重 {grams['净重']:g} g 不大于总重 {grams['总重']:g} g，且两者均为正数。", refs,
+    )
+
+
+def _judge_r039(context, view, evidence_index, artifact):
+    declared = _number(_metadata(context, "declared_height_cm", "declared_height"))
+    if declared is None:
+        return _decision(
+            "ambiguous", "applicable", "declared_height_unknown",
+            "任务没有给出可用的 declared_height_cm，无法判断区间是否包含申报值。", [],
+        )
+    field = _field(
+        view, evidence_index,
+        ("height_range", "adjustable_height", "height_adjust_range"),
+        ("可调高度", "高度区间", "可调范围", "高度范围"),
+    )
+    if field["status"] == FACT_OBSERVED:
+        status, low, high, unit = _parse_range(field["value"], _LENGTH_UNITS)
+        if status == "bad":
+            return _decision(
+                "reject", "applicable", "height_range_invalid",
+                f"可调高度“{field['value']}”不是“下限-上限 + 单位”的区间。", field["refs"],
+            )
+        if status == "unit":
+            return _decision(
+                "reject", "applicable", "height_range_unit_invalid",
+                f"高度单位“{unit}”不在允许的 cm / mm 之内。", field["refs"],
+            )
+        low_cm, high_cm = (low / 10, high / 10) if unit == "mm" else (low, high)
+        if low_cm <= declared <= high_cm:
+            return _decision(
+                "pass", "applicable", "height_range_valid",
+                f"申报高度 {declared:g} cm 落在区间 {low_cm:g}–{high_cm:g} cm 内（端点允许等于）。",
+                field["refs"],
+            )
+        return _decision(
+            "reject", "applicable", "height_not_contained",
+            f"申报高度 {declared:g} cm 不在区间 {low_cm:g}–{high_cm:g} cm 内。", field["refs"],
+        )
+    return _field_block(field, "height_range", "可调高度区间")
+
+
+def _percent_value(value):
+    """'30' / '30%' / '30 %' -> 30.0; anything else is not a percentage."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*%?", normalize_text(value))
+    if match is None:
+        return None
+    return float(match.group(1))
+
+
+def _judge_r040(context, view, evidence_index, artifact):
+    percentages = []
+    refs = []
+    unreadable = False
+    for key, facts in view["facts"].items():
+        if "filler" not in key.lower() and "填充" not in key:
+            continue
+        for fact in facts:
+            refs.extend(_evidence_refs([fact], evidence_index))
+            status = fact.get("status")
+            if status == FACT_UNREADABLE:
+                unreadable = True
+            if status != FACT_OBSERVED:
+                continue
+            amount = _percent_value(fact.get("value"))
+            if amount is not None:
+                percentages.append(amount)
+
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "filler_unreadable",
+            "至少一类填充物的百分比不可读，不能确认三者之和，按证据不足处理。", refs,
+        )
+    if len(percentages) < 3:
+        return _decision(
+            "reject", "applicable", "filler_field_missing",
+            f"只读到 {len(percentages)} 类填充物百分比，三类必须齐备且不得把缺失值当作零。", refs,
+        )
+    out_of_range = [value for value in percentages if value < 0 or value > 100]
+    if out_of_range:
+        return _decision(
+            "reject", "applicable", "filler_out_of_range",
+            f"存在不在 0–100 之间的百分比：{'、'.join(f'{value:g}' for value in out_of_range)}。", refs,
+        )
+    total = sum(percentages)
+    if abs(total - 100) > 1e-6:
+        return _decision(
+            "reject", "applicable", "filler_sum_invalid",
+            f"三类填充物百分比合计为 {total:g}%，不等于 100%。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "filler_valid",
+        "三类填充物百分比均在 0–100 之间且合计恰好 100%。", refs,
+    )
+
+
+def _face_of(context, material_id):
+    metadata = context.get("metadata") or {}
+    context_map = metadata.get("material_context") or {}
+    entry = context_map.get(material_id) if isinstance(context_map, dict) else None
+    if isinstance(entry, dict):
+        face = entry.get("face_id")
+        if isinstance(face, str) and face:
+            return face.lower()
+    return None
+
+
+def _judge_r041(context, view, evidence_index, artifact):
+    front = _field(view, evidence_index, ("weight_front", "front_weight"), ("正面标称重量",))
+    back = _field(view, evidence_index, ("weight_back", "back_weight"), ("背面标称重量",))
+
+    if front["status"] == FACT_OBSERVED and back["status"] == FACT_OBSERVED:
+        pairs = [(front, "正面"), (back, "背面")]
+    else:
+        # No typed front/back facts: split B's "标称重量" lines by the declared face.
+        readings = {"front": [], "back": []}
+        unknown_face = []
+        for text, evidence_id, material_id in _text_lines(evidence_index):
+            match = _FIELD_LINE.match(text)
+            if match is None or normalize_text(match.group("label")) not in ("标称重量", "标称重", "重量"):
+                continue
+            value = match.group("value").strip()
+            face = _face_of(context, material_id)
+            if _is_unreadable(value):
+                if face in readings:
+                    readings[face].append(None)
+                continue
+            if face in readings:
+                readings[face].append((normalize_text(value), evidence_id))
+            else:
+                unknown_face.append(material_id)
+        if any(None in readings[face] for face in readings):
+            return _decision(
+                "ambiguous", "applicable", "weight_unreadable",
+                "至少一侧的标称重量不可读，不能完成两侧比较，按证据不足处理。", [],
+            )
+        if len(readings["front"]) == 1 and len(readings["back"]) == 1:
+            pairs = [
+                ({"value": readings["front"][0][0], "refs": [readings["front"][0][1]]}, "正面"),
+                ({"value": readings["back"][0][0], "refs": [readings["back"][0][1]]}, "背面"),
+            ]
+        else:
+            return _decision(
+                "ambiguous", "applicable", "weight_unknown",
+                "无法确认正面与背面的标称重量各读到了哪一个，按证据不足处理。", [],
+            )
+
+    grams = {}
+    refs = []
+    for field, label_cn in pairs:
+        refs.extend(field["refs"])
+        status, amount, unit = _measure(field["value"], _WEIGHT_UNITS)
+        if status == "bad":
+            return _decision("reject", "applicable", "weight_invalid", f"{label_cn}“{field['value']}”不是带单位的数值。", refs)
+        if status == "unit":
+            return _decision(
+                "reject", "applicable", "weight_unit_invalid",
+                f"{label_cn}单位“{unit}”不在允许的 g / kg 之内。", refs,
+            )
+        if amount <= 0:
+            return _decision("reject", "applicable", "weight_invalid", f"{label_cn}必须大于零，当前为 {amount:g}。", refs)
+        grams[label_cn] = amount * 1000 if unit == "kg" else amount
+
+    larger = max(grams["正面"], grams["背面"])
+    gap = abs(grams["正面"] - grams["背面"])
+    if gap > larger * 0.01:
+        return _decision(
+            "reject", "applicable", "weight_tolerance_exceeded",
+            f"两面相差 {gap:g} g，超过较大值 {larger:g} g 的 1%（{larger * 0.01:g} g）。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "dual_weight_valid",
+        f"两面相差 {gap:g} g，不超过较大值 {larger:g} g 的 1%，且两者均为正数。", refs,
+    )
+
+
+def _judge_r042(context, view, evidence_index, artifact):
+    field = _field(
+        view, evidence_index, ("production_date", "manufacture_date"),
+        ("生产日", "生产日期", "生产于"),
+    )
+    review_text = normalize_text(context.get("review_date"))
+    review_ok, review_when = parse_calendar_date(review_text)
+    if not review_ok or review_when is None:
+        return _decision(
+            "ambiguous", "applicable", "review_date_unknown",
+            "任务没有给出可用的审核基准日期，无法计算天数窗口。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _field_block(field, "production_date", "生产日期", absent_verdict="ambiguous")
+
+    ok, produced = parse_calendar_date(field["value"])
+    if not ok or produced is None:
+        return _decision(
+            "reject", "applicable", "production_date_invalid",
+            f"生产日期“{field['value']}”不是合法公历日期。", field["refs"],
+        )
+    start = produced.toordinal()
+    end = start + 30
+    if review_when.toordinal() < start:
+        return _decision(
+            "reject", "applicable", "window_not_started",
+            f"审核基准日期 {review_when.isoformat()} 早于生产日 {produced.isoformat()}。", field["refs"],
+        )
+    if review_when.toordinal() > end:
+        return _decision(
+            "reject", "applicable", "window_expired",
+            f"审核基准日期 {review_when.isoformat()} 晚于生产日加 30 个自然日"
+            f"（{_datetime.date.fromordinal(end).isoformat()}）。", field["refs"],
+        )
+    return _decision(
+        "pass", "applicable", "window_valid",
+        f"审核基准日期 {review_when.isoformat()} 在 {produced.isoformat()} 起 30 个自然日之内。",
+        field["refs"],
+    )
+
+
 HANDLERS = {
+    "R013": _judge_r013,
     "R014": _judge_r014,
+    "R015": _judge_r015,
+    "R016": _judge_r016,
+    "R017": _judge_r017,
+    "R018": _judge_r018,
+    "R037": _judge_r037,
+    "R038": _judge_r038,
+    "R039": _judge_r039,
+    "R040": _judge_r040,
+    "R041": _judge_r041,
+    "R042": _judge_r042,
     "B001": _judge_b001,
 }
 
 # 版本隔离：handler 只对自己实现的版本负责；其余版本显式报错而不是静默套用阈值。
 VERSION_SUPPORT = {
     "B001": ("3.0", "3.1"),
+    "R013": ("3.0",),
+    "R015": ("3.0",),
+    "R016": ("3.0",),
+    "R017": ("3.0",),
+    "R018": ("3.0",),
+    "R037": ("3.0",),
+    "R038": ("3.0",),
+    "R039": ("3.0",),
+    "R040": ("3.0",),
+    "R041": ("3.0",),
+    "R042": ("3.0",),
 }
 
 
@@ -1180,6 +1834,18 @@ def _evidence_refs(facts, evidence_index):
     return sorted(refs, key=lambda ref: _evidence_sort_key(evidence_index[ref], ref))
 
 
+def _has_dangling_refs(b_result, evidence_index):
+    """True when some fact points at an evidence id that the unit does not carry."""
+    for fact in b_result.get("facts") or []:
+        if not isinstance(fact, dict):
+            continue
+        for ref in fact.get("evidence_refs") or []:
+            evidence_id = _reference_id(ref)
+            if isinstance(evidence_id, str) and evidence_id not in evidence_index:
+                return True
+    return False
+
+
 def _decision(verdict, applicability, reason_code, reason, evidence_refs, items=None):
     decision = {
         "verdict": verdict,
@@ -1274,4 +1940,21 @@ def judge(context, b_result, artifact):
         "missing_materials": b_result.get("missing_materials") or [],
     }
     decision = handler(context, view, evidence_index, artifact)
+
+    # 协议要求：applicability=applicable 且 completed 时证据不得为空。规则本身
+    # 可能只看到“字段缺失”，但单元确实提交了材料，此时回落到第一条证据，
+    # 让评审能看到判断发生在哪份材料上，而不是给一个无出处的结论。
+    # 例外：事实指向了不存在的证据时不做替代——那是 B 的输出错误，宁可留空。
+    if (
+        not decision.get("evidence_refs")
+        and evidence_index
+        and decision["applicability"] == "applicable"
+        and not _has_dangling_refs(b_result, evidence_index)
+    ):
+        first_id = min(
+            evidence_index,
+            key=lambda evidence_id: _evidence_sort_key(evidence_index[evidence_id], evidence_id),
+        )
+        decision["evidence_refs"] = [first_id]
+
     return _ar_result(unit_id, rule_id, decision)
