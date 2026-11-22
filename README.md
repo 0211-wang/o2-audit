@@ -73,7 +73,7 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 - `artifact_manifest.json` 按规则 ID 和版本记录真实 policy 文件及 SHA-256，`infer` 在运行前重新核对文件摘要。A 的判断函数收到该 policy 的规则与配置。
 - `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
 - 当前产物哈希覆盖规则和配置。联调时记录 A、B 的代码提交及模型配置，正式发布还需冻结适配器代码和运行环境。依赖锁在 macOS ARM64、Python 3.11 上实测，Windows 和 Linux 的安装验证留到对应机器上。
-- `annotate` 和 `evaluate` 的命令见第 6、7 节。`iterate` 和产品验收属于后续里程碑。
+- `annotate` 和 `evaluate` 的命令见第 6、7 节。`iterate` 和版本恢复见第 8 节。产品操作仍需按 P-TASK 逐项验收。
 
 ## 5. 合并流程
 
@@ -98,6 +98,8 @@ python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifact
 
 M3 最终验收需由实际 A/B 实现跑公开数据。90 mm 附签在 3.0 应为 `pass`、3.1 应为 `reject`，79 mm 两版均应为 `pass`。三个公开标注目标使用官方 `validate_annotations.py` 在独立进程对照参考，核对值及类型、状态、整条规则的标签、材料、源页和 `IoU≥0.5`。
 
+A 的 B001 入口接齐后，可运行 `python -B tools/check_b001_team.py --out runs/b001-team.json`。它用 v1.1 的合成 BResult 调用真实 A 判定和 C 流水线，覆盖双标签、连接可见/未知及 90 mm、79 mm 双版本边界。任一预期不符时返回非零，报告保留实际原因码。真实 OCR 验收继续使用公开图片。
+
 ## 7. 结论质量评估
 
 在设置了 `O2_OFFICIAL_DIR` 的环境中传入同一批审核任务、预测和公开自评参考。下面的命令使用官方参考预测核对评分算法。评估团队实现时，将 `--outputs` 替换为本次 `infer` 的输出，并使用新的报告路径。
@@ -112,3 +114,36 @@ python -B app.py evaluate --plugin quality --inputs "$dev_data/inputs/audit_inpu
 每个插件在 `plugins/<插件ID>.json` 注册，也可用 `--plugin-dir` 指定另一注册目录。清单字段见 [quality.json](plugins/quality.json)，入口签名为 `evaluate(inputs, outputs, references, context)`。设置 `"enabled": false` 跳过调用。重复传入 `--plugin` 时，各插件独立执行，批量结果保存在 `reports`。任何插件失败都会留下错误报告并使批次返回非零。
 
 本地运行器为每个插件创建独立进程和临时工作目录，传入 JSON 副本并检测输入改动。可用 `PLUGIN_TIMEOUT_SECONDS` 设置本次调用时限。需要限制文件系统权限或网络访问时，由评测环境提供只读挂载等操作系统级隔离。正式评测标签由组织方保管。B 的证据内容插件待注册验收。
+
+## 8. 反馈候选与版本恢复
+
+`iterate` 校验反馈的 `base_artifact_sha256` 与完整 baseline 目录相等，核对反馈单元与 repair 输入后，把候选写入新目录。
+
+```bash
+python -B app.py iterate --base BASELINE_DIR --feedback FEEDBACK_JSON --input REPAIR_JSONL --out CANDIDATE_DIR
+```
+
+在建设配置中设置 `"iteration_decider": "模块:函数"`，由 A 实现 `decide(feedback, inputs, artifacts)`。三个参数使用独立副本，`artifacts` 按 `(rule_id, rule_version)` 索引冻结规则及配置。返回的 `decisions` 对每个 packet 记录 `accept/reject/defer`、`reason` 和 `rule_citations`。每条引用包含 `rule_id`、`rule_version` 和原文中的 `quote`。可执行配置更新放在 `updates`，每项包含 `rule_id`、`rule_version`、完整新 `config` 和支撑改动的 `packet_ids`。更新必须绑定同规则版本的已采纳反馈。
+
+没有配置决策适配器时，建议逐条记为 `defer`，生成 `no_change` 候选并保留原 policy。实际改动记录在候选的 `iteration_report.json`，无关规则复用原产物哈希。整体目录哈希会包含这份报告。迭代过程分需 A 提供逐条判断和原文依据。
+
+开发阶段可用独立评估进程检查公开 repair/protected 回归。把两组任务合成 `ALL_INPUTS`，对应公开参考放入 `PUBLIC_REFERENCES`，baseline 与 candidate 分别在同一批任务上生成预测。
+
+```bash
+python -B app.py evaluate --plugin iteration_gate --inputs ALL_INPUTS --outputs CANDIDATE_OUTPUTS --references PUBLIC_REFERENCES --baseline-outputs BASELINE_OUTPUTS --repair-inputs REPAIR_JSONL --out GATE_REPORT_JSON
+```
+
+报告按官方 `quality.gate` 检查保护集新增联合错误、repair 准确率及执行失败与缺失，返回 `promotion_eligible`。正式候选选用由组织方验证和记录。
+
+版本库把完整产物复制到内容哈希目录，以 SQLite 保存活动版本和历史。下列命令中的 SHA 是注册命令返回的产物根哈希。重复注册同一目录复用同一记录。
+
+```bash
+python -B app.py version --store VERSION_STORE register --artifacts BASELINE_DIR
+python -B app.py version --store VERSION_STORE register --artifacts CANDIDATE_DIR
+python -B app.py version --store VERSION_STORE activate --sha256 BASELINE_SHA
+python -B app.py version --store VERSION_STORE activate --sha256 CANDIDATE_SHA --expected-active BASELINE_SHA
+python -B app.py version --store VERSION_STORE rollback --sha256 BASELINE_SHA --expected-active CANDIDATE_SHA
+python -B app.py version --store VERSION_STORE list
+```
+
+`infer` 和 `annotate` 的 `--artifacts` 可直接指向 `VERSION_STORE`，两者读取同一活动快照并重新核对完整根哈希。`--expected-active` 可在其他操作已经切换版本时拒绝过期请求。发布前仍需同步冻结源码、适配器和运行环境，并由队友在目标环境复现。

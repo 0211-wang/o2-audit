@@ -67,6 +67,21 @@ class Protocol:
             issues.append("annotation_value_requires_string")
         return issues
 
+    @cached_property
+    def _feedback(self):
+        return self._load_schema(self._protocol_dir / "feedback.schema.json")
+
+    def feedback_errors(self, packet):
+        issues = self._schema_errors(self._feedback, packet)
+        if issues:
+            return issues
+        if not packet["feedback_id"].strip():
+            issues.append("blank_feedback_id")
+        for index, item in enumerate(packet["items"]):
+            if any(not value.strip() for value in item.values()):
+                issues.append(f"blank_feedback_item:{index}")
+        return issues
+
     @staticmethod
     def _schema_errors(validator, value):
         return [

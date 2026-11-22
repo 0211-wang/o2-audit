@@ -30,7 +30,7 @@ def main():
             parser.exit(1, "R014 judge or team chain tests are missing.\n")
         patterns.extend(["test_team_a*.py", "test_r014_team_chain.py"])
     if os.environ.get("O2_OFFICIAL_DIR"):
-        patterns.extend(["test_pipeline.py", "test_annotation.py"])
+        patterns.extend(["test_pipeline.py", "test_annotation.py", "test_iteration.py"])
     else:
         print("Official protocol checks need O2_OFFICIAL_DIR.", flush=True)
 

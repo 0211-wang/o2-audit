@@ -127,6 +127,14 @@ def evaluate_command(args, protocol):
     context = {"schema_version": SCHEMA, "purpose": "evaluation"}
     if args.baseline_outputs:
         context["baseline_outputs"] = protocol.read_rows(args.baseline_outputs, missing_ok=False)
+    if args.repair_inputs:
+        repair_tasks = protocol.read_rows(args.repair_inputs, missing_ok=False)
+        if any(protocol.input_errors(task) for task in inputs + repair_tasks):
+            raise ValueError("Repair comparison requires valid audit inputs")
+        scheduled = {task["audit_unit_id"]: task for task in inputs}
+        if any(task != scheduled.get(task.get("audit_unit_id")) for task in repair_tasks):
+            raise ValueError("Repair tasks must belong to this frozen evaluation batch")
+        context["repair_unit_ids"] = [task["audit_unit_id"] for task in repair_tasks]
     directory = args.plugin_dir.resolve()
     protocol_tools = args.official_dir.resolve() / "02_协议与评分" / "校验工具"
     reports = [

@@ -70,8 +70,7 @@ def _check_config(config: dict) -> None:
     if not isinstance(config, dict) or config.get("mode") not in ("mock", "team"):
         raise ValueError('Config must select mode "mock" or "team"')
     adapters = ["extractor", "judge"] if config["mode"] == "team" else []
-    if "annotator" in config:
-        adapters.append("annotator")
+    adapters.extend(field for field in ("annotator", "iteration_decider") if field in config)
     for key in adapters:
         adapter = config.get(key)
         if not isinstance(adapter, str) or not re.fullmatch(r"[\w.]+:\w+", adapter):

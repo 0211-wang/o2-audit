@@ -4,14 +4,17 @@ import argparse
 import json
 import os
 import sys
+import sqlite3
 from collections import Counter
 from pathlib import Path
 
 from src.annotation import run_annotations
 from src.artifacts import build, load_artifacts
 from src.evaluation import DEFAULT_PLUGINS, evaluate_command
+from src.iteration import iterate
 from src.pipeline import AuditPipeline
 from src.protocol import Protocol
+from src.versions import resolve_artifacts, version_command
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -137,12 +140,31 @@ def main():
         evaluate.add_argument(f"--{name}", type=Path, required=True)
     evaluate.add_argument("--plugin-dir", type=Path, default=DEFAULT_PLUGINS)
     evaluate.add_argument("--baseline-outputs", type=Path, help="Earlier predictions for the same tasks")
+    evaluate.add_argument("--repair-inputs", type=Path, help="Public repair tasks within the evaluation batch")
+    iteration = commands.add_parser("iterate", help="Build a separate candidate bound to teacher feedback")
+    for name in ("base", "feedback", "input", "out"):
+        iteration.add_argument(f"--{name}", type=Path, required=True)
+    version = commands.add_parser("version", help="Register, activate and roll back persistent artifact snapshots")
+    version.add_argument("--store", type=Path, required=True)
+    actions = version.add_subparsers(dest="action", required=True)
+    register = actions.add_parser("register")
+    register.add_argument("--artifacts", type=Path, required=True)
+    actions.add_parser("list")
+    for action in ("activate", "rollback"):
+        select = actions.add_parser(action)
+        select.add_argument("--sha256", required=True)
+        select.add_argument("--expected-active")
     args = parser.parse_args()
     if args.official_dir is None:
         parser.error("Set O2_OFFICIAL_DIR or pass --official-dir before the subcommand")
 
     try:
         protocol = Protocol(args.official_dir)
+        if args.command in ("infer", "annotate"):
+            args.artifacts = resolve_artifacts(args.artifacts, protocol)
+        if args.command == "version":
+            print(json.dumps(version_command(args, protocol), ensure_ascii=False))
+            return 0
         if args.command == "build":
             build(args.rules, args.config, args.out, protocol)
             print(args.out / "artifact_manifest.json")
@@ -151,8 +173,12 @@ def main():
             return _annotate(args, protocol)
         if args.command == "evaluate":
             return evaluate_command(args, protocol)
+        if args.command == "iterate":
+            report = iterate(args, protocol)
+            print(json.dumps({"action": report["action"], "candidate": str(args.out)}, ensure_ascii=False))
+            return 0
         return _infer(args, protocol)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"o2: {exc}", file=sys.stderr)
         return 1
 

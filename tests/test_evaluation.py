@@ -106,6 +106,28 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(by_id["unit5"]["change"], "new_error")
         self.assertEqual(by_id["unit0"]["baseline_outcome"], "invalid")
 
+    def test_iteration_gate_rejects_new_protected_error_and_accepts_repair_only_fix(self):
+        outputs = self.vector()
+        baseline = self.root / "baseline.jsonl"
+        repair = self.root / "repair.jsonl"
+        self.write(baseline, outputs)
+        self.write(repair, [json.loads(self.paths[0].read_text().splitlines()[5])])
+        outputs[5]["label"] = "reject"
+        self.write(self.paths[1], outputs)
+        extra = ("--baseline-outputs", baseline, "--repair-inputs", repair)
+        run = self.evaluate(*extra, plugins=("iteration_gate",))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(self.report.read_text())
+        self.assertEqual(report["metrics"], {"comparison_inputs_valid": True, "promotion_eligible": True})
+        self.report = self.root / "regression.json"
+        outputs[0]["label"] = "reject"
+        self.write(self.paths[1], outputs)
+        run = self.evaluate(*extra, plugins=("iteration_gate",))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(self.report.read_text())
+        self.assertFalse(report["metrics"]["promotion_eligible"])
+        self.assertEqual(report["diagnostics"][1]["new_error_ids"], ["unit0"])
+
     def test_invalid_rows_keep_the_frozen_denominator(self):
         rows = self.vector()
         rows[2]["rule_version"] = "wrong"
