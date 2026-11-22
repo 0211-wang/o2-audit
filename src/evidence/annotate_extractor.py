@@ -14,9 +14,12 @@ value=null，框选该行或其遮挡区域。". Conventions honoured here:
 - ``target`` text is parsed for the registered field vocabulary (材料编号 /
   型号 family); the matching OCR line is returned verbatim (field name
   included), NFKC-normalized and stripped.
-- ``status``: "value" when a matching line was read; "unreadable" (value
-  JSON null) when the field is absent, the material cannot be decoded, or
-  the request names no known field. We never fabricate an answer.
+- ``status``: "value" when a matching line was read; "invalid_value" when the
+  编号 value is readable but violates the explicit format convention
+  (QLAB- + exactly 6 digits, per 标注任务与样例.md: the full field line and
+  the line bbox are still returned); "unreadable" (value JSON null) when the
+  field is absent, the material cannot be decoded, or the request names no
+  known field. We never fabricate an answer.
 - ``bbox``: the matched line's normalized bbox; for unreadable targets the
   whole page [0, 0, 1, 1] is the honest "cannot localize" region
   (bbox_ok requires x1<x2 and y1<y2).
@@ -39,6 +42,13 @@ from .ocr_fields import (
 )
 
 _WHOLE_PAGE = [0.0, 0.0, 1.0, 1.0]
+
+# Explicit format convention for the 编号 (B001 第 1 项 / R013): uppercase
+# QLAB- prefix followed by exactly 6 decimal digits. Facts keep reporting the
+# raw value with status "observed" (A judges the format on its side); the
+# annotation adapter alone translates a readable-but-illegal number into
+# "invalid_value" (标注任务与样例.md §7).
+_LEGAL_MATERIAL_NUMBER = re.compile(r"QLAB-\d{6}")
 
 
 def _wanted_fields(instruction: str) -> list[tuple[str, re.Pattern]]:
@@ -95,15 +105,23 @@ def annotate(context: dict, target: dict, read_material, *, ocr=None) -> dict:
     if not wanted:
         # instruction names no registered field: never guess an answer
         return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}
-    for _, pattern in wanted:
+    for name, pattern in wanted:
         for text, bbox, confidence in observations:
             if pattern.search(text) is None:
                 continue
             if not _readable(text):
                 continue
+            status = "value"
+            if name == "material_number":
+                # 可读但编号违反明确格式约定 → invalid_value；完整字段行
+                # 和行框照常返回（协议：只看本目标字段自身的违规）。
+                raw = pattern.search(text).group("value")
+                normalized = unicodedata.normalize("NFKC", raw).strip()
+                if _LEGAL_MATERIAL_NUMBER.fullmatch(normalized) is None:
+                    status = "invalid_value"
             return {
                 "value": unicodedata.normalize("NFKC", text).strip(),
-                "status": "value",
+                "status": status,
                 "bbox": bbox if bbox is not None else _WHOLE_PAGE,
             }
     return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}
