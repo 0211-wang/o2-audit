@@ -1,0 +1,13 @@
+{
+  "mode": "team",
+  "extractor": "src.evidence.ocr_full:extract",
+  "judge": "team_a:judge",
+  "rules": {
+    "B001": {
+      "thresholds_mm": {
+        "3.0": 100,
+        "3.1": 80
+      }
+    }
+  }
+}
