@@ -6,6 +6,7 @@ from functools import lru_cache
 from numbers import Real
 
 from .image_utils import get_image_size, pixel_bbox_to_normalized
+from .ocr_fields import apply_fields
 from .types import (
     EXECUTION_COMPLETED,
     EXECUTION_ERROR,
@@ -92,13 +93,40 @@ def _observations(lines, width: int, height: int) -> list[tuple]:
     return observations
 
 
+def _line_observations(lines, width: int, height: int) -> list[tuple]:
+    """Every OCR line (not only batch-number lines) as (text, bbox, confidence)."""
+    if lines is None:
+        return []
+    if not isinstance(lines, (list, tuple)):
+        raise ValueError("OCR lines must be a sequence")
+
+    observations = []
+    for line in lines:
+        if not isinstance(line, (list, tuple)) or len(line) != 3 or not isinstance(line[1], str):
+            raise ValueError("Invalid OCR line")
+        polygon, text, score = line
+        confidence = None
+        if isinstance(score, Real) and not isinstance(score, bool) and 0 <= score <= 1:
+            confidence = float(score)
+        observations.append((text, _bounding_box(polygon, width, height), confidence))
+    return observations
+
+
 def extract(
     context: dict,
     read_material: Callable[[str], bytes],
     *,
     ocr: Callable[[bytes], tuple] | None = None,
+    extended: bool = False,
 ) -> dict:
-    """Return OCR observations for the current audit unit, without deciding the rule."""
+    """Return OCR observations for the current audit unit, without deciding the rule.
+
+    With ``extended=False`` (default) the result stays byte-identical to the
+    R014-only contract. With ``extended=True`` the registered field and
+    relation vocabulary from ``ocr_fields.py`` is folded into ``facts`` as
+    well (A's interface decision §8.1); enable it through the pipeline config
+    via ``src.evidence.ocr_fields:extract``.
+    """
     unit_id = context["audit_unit_id"]
     photos = [material for material in context["materials"] if material["role"] == "package_photos"]
     result = _result(unit_id)
@@ -168,4 +196,6 @@ def extract(
                     "reason": "识别出的批次号原文不同。",
                     "evidence_refs": [first_observed[1], evidence_id],
                 })
+        if extended:
+            apply_fields(result, photo, _line_observations(lines, *size))
     return result
