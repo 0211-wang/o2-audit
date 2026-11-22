@@ -69,11 +69,12 @@ def _rule_key(rule: dict) -> tuple[str, str]:
 def _check_config(config: dict) -> None:
     if not isinstance(config, dict) or config.get("mode") not in ("mock", "team"):
         raise ValueError('Config must select mode "mock" or "team"')
-    if config["mode"] == "team":
-        for key in ("extractor", "judge"):
-            adapter = config.get(key)
-            if not isinstance(adapter, str) or not re.fullmatch(r"[\w.]+:\w+", adapter):
-                raise ValueError(f"Team config needs {key} in module:function form")
+    adapters = ["extractor", "judge"] if config["mode"] == "team" else []
+    adapters.extend(field for field in ("annotator", "iteration_decider") if field in config)
+    for key in adapters:
+        adapter = config.get(key)
+        if not isinstance(adapter, str) or not re.fullmatch(r"[\w.]+:\w+", adapter):
+            raise ValueError(f"{config['mode'].capitalize()} config needs {key} in module:function form")
 
 
 def _artifact_version(sha256: str) -> str:

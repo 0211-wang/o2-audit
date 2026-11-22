@@ -15,6 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -25,18 +26,14 @@ jobs:
         run: python -m pip install -r requirements.lock
       - name: Compile Python sources
         run: python -m compileall -q .
-      - name: Run offline component tests
+      - name: Run shared R014 checks
         run: |
-          python -B -m unittest discover -s tests -p test_offline.py -v
-          python -B -m unittest discover -s tests -p test_r014_contract.py -v
-      - name: Run the shared R014 judge and pipeline checks
-        run: |
-          if [ -f team_a.py ]; then
-            python -B -m unittest discover -s tests -p 'test_team_a*.py' -v
+          flags=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The first parent of the checked-out PR merge commit is the tested base.
+            base_judge=$(git ls-tree --name-only HEAD^1 -- team_a.py)
+            if [[ -n "$base_judge" ]]; then
+              flags+=(--require-team)
+            fi
           fi
-          python -B -m unittest discover -s tests -p test_r014_team_chain.py -v
-      - name: Check evidence prototype and legacy fixtures
-        run: |
-          python -B test_stage1.py
-          python -B test_stage4_facts.py -v
-          python -B test_pipeline.py
+          python -B tools/check_r014_offline.py "${flags[@]}"

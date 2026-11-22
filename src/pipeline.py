@@ -14,6 +14,10 @@ RESULT_ARRAYS = {
     "extract": ("facts", "evidence", "missing_materials", "conflicts", "warnings"),
     "judge": ("evidence_refs", "hit_rules", "rule_results"),
 }
+B001_RELATION_ENDPOINTS = {
+    "label_on_carrier": ("label", ("package", "tag")),
+    "tag_attached_to_package": ("tag", ("package",)),
+}
 
 
 class StageError(ValueError):
@@ -59,7 +63,7 @@ def _adapter_result(stage, result, unit_id):
     return result
 
 
-def _official_evidence(context, extracted, judged):
+def _evidence_index(context, extracted):
     pages = {material["material_id"]: material["page_index"] for material in context["materials"]}
     index = {}
     for evidence in extracted["evidence"]:
@@ -79,10 +83,113 @@ def _official_evidence(context, extracted, judged):
             item["bbox"] = evidence["bbox"]
         index[eid] = item
 
+    return index
+
+
+def _official_evidence(context, extracted, judged, *, index=None):
+    if index is None:
+        index = _evidence_index(context, extracted)
     refs = judged["evidence_refs"]
     if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in index for ref in refs):
         raise StageError("invalid_evidence_reference")
     return [index[ref] for ref in refs]
+
+
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _b001_records(extracted, field):
+    rows = extracted.get(field)
+    if not isinstance(rows, list):
+        raise StageError("extract_contract_invalid", field)
+    for number, record in enumerate(rows):
+        path = f"{field}[{number}]"
+        if not isinstance(record, dict):
+            raise StageError("extract_contract_invalid", path)
+        yield path, record
+
+
+def _check_b001_refs(record, path, evidence_index):
+    refs = record.get("evidence_refs")
+    if not isinstance(refs, list) or any(not _nonblank(ref) or ref not in evidence_index for ref in refs):
+        raise StageError("extract_contract_invalid", f"{path}.evidence_refs")
+
+
+def _checked_b001_evidence(context, extracted):
+    for path, record in _b001_records(extracted, "evidence"):
+        for field in ("evidence_id", "material_id", "source", "location", "evidence_text"):
+            if not _nonblank(record.get(field)):
+                raise StageError("extract_contract_invalid", f"{path}.{field}")
+        for field in ("page", "bbox", "confidence"):
+            if field not in record:
+                raise StageError("extract_contract_invalid", f"{path}.{field}")
+        confidence = record["confidence"]
+        if confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1):
+            raise StageError("extract_contract_invalid", f"{path}.confidence")
+        box = record["bbox"]
+        if box is not None and (
+            not isinstance(box, list)
+            or len(box) != 4
+            or any(type(coordinate) not in (int, float) for coordinate in box)
+            or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1)
+        ):
+            raise StageError("extract_contract_invalid", f"{path}.bbox")
+    return _evidence_index(context, extracted)
+
+
+def _check_b001_extract(context, extracted):
+    evidence_index = _checked_b001_evidence(context, extracted)
+    object_kinds = {}
+    for path, obj in _b001_records(extracted, "objects"):
+        object_id = obj.get("object_id")
+        if not _nonblank(object_id) or object_id in object_kinds:
+            raise StageError("extract_contract_invalid", f"{path}.object_id")
+        kind = obj.get("kind")
+        if kind not in ("package", "label", "tag", "certificate"):
+            raise StageError("extract_contract_invalid", f"{path}.kind")
+        object_kinds[object_id] = kind
+        _check_b001_refs(obj, path, evidence_index)
+
+    for path, fact in _b001_records(extracted, "facts"):
+        if not _nonblank(fact.get("key")):
+            raise StageError("extract_contract_invalid", f"{path}.key")
+        status = fact.get("status")
+        if status not in ("observed", "absent", "unreadable", "not_submitted", "unknown"):
+            raise StageError("extract_contract_invalid", f"{path}.status")
+        if "value" not in fact or (fact["value"] is not None) != (status == "observed"):
+            raise StageError("extract_contract_invalid", f"{path}.value")
+        object_id = fact.get("object_id")
+        if object_id is not None and (not _nonblank(object_id) or object_id not in object_kinds):
+            raise StageError("extract_contract_invalid", f"{path}.object_id")
+        _check_b001_refs(fact, path, evidence_index)
+
+    for path, relation in _b001_records(extracted, "relations"):
+        kind = relation.get("kind")
+        if not _nonblank(kind) or kind not in B001_RELATION_ENDPOINTS:
+            raise StageError("extract_contract_invalid", f"{path}.kind")
+        if relation.get("status") not in ("observed", "absent", "unknown"):
+            raise StageError("extract_contract_invalid", f"{path}.status")
+        source_kind, target_kinds = B001_RELATION_ENDPOINTS[kind]
+        for field, allowed_kinds in (("from_object_id", (source_kind,)), ("to_object_id", target_kinds)):
+            object_id = relation.get(field)
+            if not _nonblank(object_id) or object_kinds.get(object_id) not in allowed_kinds:
+                raise StageError("extract_contract_invalid", f"{path}.{field}")
+        _check_b001_refs(relation, path, evidence_index)
+
+    for path, conflict in _b001_records(extracted, "conflicts"):
+        for field in ("field", "reason"):
+            if not _nonblank(conflict.get(field)):
+                raise StageError("extract_contract_invalid", f"{path}.{field}")
+        for field in ("left", "right"):
+            if field not in conflict:
+                raise StageError("extract_contract_invalid", f"{path}.{field}")
+        _check_b001_refs(conflict, path, evidence_index)
+
+    for field in ("missing_materials", "warnings"):
+        if any(not isinstance(item, str) for item in extracted[field]):
+            raise StageError("extract_contract_invalid", field)
+    return evidence_index
 
 
 class AuditPipeline:
@@ -125,6 +232,7 @@ class AuditPipeline:
             stage = "extract"
             read_material = material_reader(input_path, context, self.protocol)
             extracted = _adapter_result(stage, extract(deepcopy(context), read_material), unit_id)
+            evidence_index = _check_b001_extract(context, extracted) if context["rule_id"] == "B001" else None
             stage = "judge"
             judged = _adapter_result(
                 stage, judge(deepcopy(context), deepcopy(extracted), deepcopy(artifact)), unit_id
@@ -136,7 +244,7 @@ class AuditPipeline:
                 applicability=judged["applicability"],
                 reason_code=judged["reason_code"],
                 reason=judged["reason"],
-                evidence=_official_evidence(context, extracted, judged),
+                evidence=_official_evidence(context, extracted, judged, index=evidence_index),
             )
             issues = self.protocol.prediction_errors(prediction, context, artifact["artifact_version"])
             if issues:

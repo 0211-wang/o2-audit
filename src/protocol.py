@@ -1,6 +1,7 @@
 """Load the published validators from a local copy of the official materials."""
 
 import json
+from functools import cached_property
 from pathlib import Path
 from runpy import run_path
 
@@ -10,6 +11,7 @@ from jsonschema import Draft202012Validator
 class Protocol:
     def __init__(self, official_dir: Path):
         protocol_dir = official_dir / "02_协议与评分"
+        self._protocol_dir = protocol_dir
         tools_dir = protocol_dir / "校验工具"
         self._contracts = run_path(str(tools_dir / "contracts.py"))
         hashing = run_path(str(tools_dir / "artifact_hash.py"))
@@ -31,6 +33,54 @@ class Protocol:
         return self._contracts["prediction_errors"](output, context, artifact_version) + self._schema_errors(
             self._output, output
         )
+
+    @cached_property
+    def _annotation_target(self):
+        return self._load_schema(self._protocol_dir / "annotation_task.schema.json")
+
+    @cached_property
+    def _annotation_output(self):
+        return self._load_schema(self._protocol_dir / "annotation.schema.json")
+
+    def annotation_target_errors(self, target):
+        issues = self._schema_errors(self._annotation_target, target)
+        if issues:
+            return issues
+        nonempty = self._contracts["nonempty"]
+        if any(not nonempty(target[key], 256) for key in ("annotation_id", "audit_unit_id", "material_id")):
+            issues.append("annotation_target_identifier")
+        if not self._contracts["integer"](target["page_index"]):
+            issues.append("annotation_target_page_type")
+        if not target["target"].strip():
+            issues.append("annotation_target_blank_instruction")
+        return issues
+
+    def annotation_errors(self, output, target, context):
+        issues = self._contracts["annotation_errors"](output, target, context) + self._schema_errors(
+            self._annotation_output, output
+        )
+        if issues:
+            return issues
+        if output["page_index"] != target["page_index"]:
+            issues.append("annotation_wrong_target_page")
+        if output["status"] != "unreadable" and not isinstance(output["value"], str):
+            issues.append("annotation_value_requires_string")
+        return issues
+
+    @cached_property
+    def _feedback(self):
+        return self._load_schema(self._protocol_dir / "feedback.schema.json")
+
+    def feedback_errors(self, packet):
+        issues = self._schema_errors(self._feedback, packet)
+        if issues:
+            return issues
+        if not packet["feedback_id"].strip():
+            issues.append("blank_feedback_id")
+        for index, item in enumerate(packet["items"]):
+            if any(not value.strip() for value in item.values()):
+                issues.append(f"blank_feedback_item:{index}")
+        return issues
 
     @staticmethod
     def _schema_errors(validator, value):

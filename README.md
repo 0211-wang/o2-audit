@@ -1,30 +1,29 @@
-# O2 商品审核官 · C 侧 R014 联调起点
+# O2 商品审核官
 
-C 侧实现 `build`、`infer`、官方输出校验、产物版本绑定和逐单元 trace。B 的 RapidOCR 已接入 C 的材料读取和证据映射。四张公开原图的 OCR 提取可单独验证。完整 `team` 审核还需要 A 的规则判定入口。
+R014 使用共享联调检查。B001 正在接入对象关系和标注。C 维护 `build`、`infer`、`annotate`、产物哈希和逐单元 trace。三人从同一版 `main` 分别开发，用共享夹具检查接口，在合并候选上验证真实链路。
 
 ## 1. 安装与共享测试
 
-在本目录启动 Python 3.10+ 环境，推荐团队约定的 Python 3.11。把官方题包解压到任意本地目录。
+团队联调使用 Python 3.11 和仓库依赖锁。把官方题包解压到本地目录。只跑合成用例时可暂不设置 `O2_OFFICIAL_DIR`。
 
 ```bash
-python -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.lock
 export O2_OFFICIAL_DIR="/绝对路径/O2_AI商品审核官_资料包"
-python -B -m unittest discover -s tests -v
+python -B tools/check_r014_offline.py
 ```
 
 Windows PowerShell 中可以执行 `py -3.11 -m venv .venv`，后续命令用 `.\.venv\Scripts\python.exe` 代替 `python`，并执行 `$env:O2_OFFICIAL_DIR = 'C:\路径\O2_AI商品审核官_资料包'`。设置该变量后运行共享测试。CLI 也接受写在子命令前的 `--official-dir`。
 
-GitHub Actions 的 **R014 offline tests** 在发往 `main` 的 PR 上验证合并后的代码，也会在 `main` 更新时运行。它先编译 Python 源码，再用合成图片和模拟 OCR 检查材料读取、判定和证据映射。目录有 `team_a.py` 时会运行 A 的判定测试和 A/B/C 共享用例。
+GitHub Actions 的 **R014 offline tests / offline-tests** 对 PR 合并后的代码运行同一命令，`main` 更新后也会运行。日志会标明是组件检查还是 A/B/C 串联检查。A 的入口进入主干后，从该主干发出的 PR 若丢失入口会失败。
 
 ```bash
-python -B -m unittest discover -s tests -p test_offline.py -v
-python -B -m unittest discover -s tests -p test_r014_contract.py -v
-python -B -m unittest discover -s tests -p test_r014_team_chain.py -v
+# 三方联调候选必须跑 A、B、C 串联用例
+python -B tools/check_r014_offline.py --require-team
 ```
 
-官方 Schema 与校验器测试仍使用本节的 `O2_OFFICIAL_DIR`。四张公开原图的联调按第 3 节运行。
+设置 `O2_OFFICIAL_DIR` 后，同一命令也执行官方 Schema 和 `contracts.py` 的 CLI 集成检查。真图验收用第 3 节的命令。
 
 ## 2. Mock 演示
 
@@ -44,22 +43,23 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 | B | `src.evidence.ocr_extractor:extract` | 用 C 的 `read_material(material_id)` 回调读取当前材料，返回 `team-0.2` 的 BResult，含材料 ID、源页、批次号原文和状态。 |
 | A | `team_a.judge(context, b_result, artifact)` | 返回 `team-0.2` 的 AResult。读取已校验的 `artifact["rule"]` 和 `artifact["config"]`，写 R014 的公历日期及流水号判定，引用 B 的证据 ID。 |
 
-将 A 的模块放在 `app.py` 同层，或在 `config.json` 用 `模块:函数` 配置 `judge`。用 Python 3.11 安装 OCR 依赖后，可以先单独验证 B 与 C。此命令用原图识别，然后在测试中对照官方公开参考。
+三方候选应包含表中的两个适配器。用 Python 3.11 安装 OCR 依赖，再运行公开真图验收。
 
 ```bash
 python -m pip install -r requirements-ocr.lock
-python -B test_stage3.py --official-dir "$O2_OFFICIAL_DIR"
+python -B tools/check_r014_public.py --official-dir "$O2_OFFICIAL_DIR"
 ```
 
-RapidOCR 在本地运行。公开参考只由上述测试读取。配置随产物保存，其他模型的密钥通过运行环境注入。
+验收命令实际执行 `build` 和 `infer`，核对四个公开单元的标签与适用性、材料源页、清单与 trace，再模拟一次同批读图失败。两次输出都检查官方校验报告。公开参考只进入验收进程，推理使用复制到临时目录的图片、任务和规则。若只想验证 B 的识别，可运行 `python -B test_stage3.py --official-dir "$O2_OFFICIAL_DIR"`。
 
 R014 的共享入口是 `src.evidence.ocr_extractor:extract`。阶段 4 原型位于 `src/evidence/ocr_stage4.py`，Stage 7 多字段及关系提取使用 `src.evidence.ocr_stage7:extract`，由对应任务配置选择。
 
 夹具形状为 `{name, context, b_result, a_result, expected}`。R014 在 `tests/fixtures/contracts/r014/cases.json`，通用状态在 `tests/fixtures/contracts/states.json`。正式字段及 BResult/AResult 约定参见《O2 三人团队工程规范 v1.1》的 `04_接口契约与字段映射.md`。
 
+需要手动逐步排查时，可保留以下运行文件。
+
 ```bash
 python -B prepare_r014.py --official-dir "$O2_OFFICIAL_DIR" --mode public --out runs/r014-01
-# A、B 模块到位后检查 config.json 中的两个入口
 python -B app.py build --rules runs/r014-01/rules.jsonl --config runs/r014-01/config.json --out runs/r014-01/artifacts
 python -B app.py infer --input runs/r014-01/audit_inputs.jsonl --artifacts runs/r014-01/artifacts --out runs/r014-01/predictions.jsonl
 python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.py" --inputs runs/r014-01/audit_inputs.jsonl --predictions runs/r014-01/predictions.jsonl
@@ -73,10 +73,77 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 - `artifact_manifest.json` 按规则 ID 和版本记录真实 policy 文件及 SHA-256，`infer` 在运行前重新核对文件摘要。A 的判断函数收到该 policy 的规则与配置。
 - `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
 - 当前产物哈希覆盖规则和配置。联调时记录 A、B 的代码提交及模型配置，正式发布还需冻结适配器代码和运行环境。依赖锁在 macOS ARM64、Python 3.11 上实测，Windows 和 Linux 的安装验证留到对应机器上。
-- `annotate`、`iterate`、`evaluate` 和产品验收属于后续里程碑。
+- `annotate` 和 `evaluate` 的命令见第 6、7 节。`iterate` 和版本恢复见第 8 节。产品操作仍需按 P-TASK 逐项验收。
 
 ## 5. 合并流程
 
-1. 从最新 `main` 建分支，提交 PR 后检查 **R014 offline tests / offline-tests**。更新了 `main` 或修复代码后，查看新一轮结果。
-2. 涉及读取回调、事实字段、证据引用或适配器入口的 PR，写明生产方和调用方的改动及验收用例，由受影响的队友一起核对。R014 和 Stage 7 分别使用各自入口。
-3. C 负责确认共享检查通过后合并。涉及 R014 真实识别或判定的改动，还要在本地用官方题包复跑四张公开原图，按已发布的协议核对结论和证据。
+1. 每个任务从最新 `main` 开自己的短分支。A 用 B 的共享事实夹具开发判定，B 用合成和公开材料验证抽取，C 用 A/B Mock 开发官方 CLI、产物及错误映射。三人共用 [R014 契约用例](tests/fixtures/contracts/r014/cases.json)，各自先跑相关单测与第 1 节的检查。
+2. 改读图回调、事实字段、证据引用或适配入口时，先在同一 Issue/PR 说明字段含义、生产方、调用方和正反例，再同步夹具与 Mock。变更 v1.1 约定的语义时由 A/B/C 确认契约版本和迁移方式。R014 与 Stage 7 使用各自配置的入口。
+3. 每个 PR 至少由一位非作者审查。公共接口由受影响的生产方和调用方复核。C 确认 PR 的 **R014 offline tests / offline-tests** 已在当前合并候选执行。涉及官方输出或构建时加跑官方校验，涉及 R014 的真实抽取、判定或链路时再跑第 3 节真图验收。M2 交接另由一位队友从干净环境复现。
+4. B001 先由三人核对 [合成关系夹具](tests/fixtures/contracts/b001/)。离线检查覆盖对象引用、关系方向和官方证据映射。A 按对象归属开发双版本判定，B 实现对象、关系和定位，C 接运行时引用校验、双版本产物选择和官方 `annotate`。共享关系格式以 v1.1 的 `objects[]`、`relations[]` 和 `facts[].object_id` 为准。
+
+仓库管理员可给 `main` 开启 PR 合并限制，并把 **R014 offline tests / offline-tests** 设为必过检查。
+
+## 6. B001 与标注对接
+
+B001 的 BResult 交给 A 前检查 v1.1 的对象、关系方向、事实归属和证据引用。没有确认到的对象或关系用空数组或适当的关系状态。Stage 7 的关系字典需要先实现 v1.1 的对象与关系数组，才能接入 B001。共享夹具中的 `certificate_no` 和原因码由 A、B、C 核对后用于真实联调。
+
+`annotate` 与 `infer` 使用同一个已构建的产物目录。完成 B 侧实现后，在构建配置中加入 `"annotator": "src.evidence.annotate_extractor:annotate"`。函数签名为 `annotate(context, target, read_material)`，返回 `value`、`status` 和 `bbox`。`target` 原样提供官方指令及源页，`read_material(target["material_id"])` 返回目标材料字节。审核链从整单元材料计算官方 `label`。
+
+```bash
+python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifacts BUILD_DIR --out ANNOTATIONS_JSONL
+```
+
+命令校验输入任务、目标、材料与精确源页，以及输出的八个官方字段。目标失败写入 `<out>.trace.jsonl`，其余目标继续。存在失败时命令返回非零，已经通过校验的标注仍会写入输出。没有 B 侧标注入口时，诊断写明配置或加载失败。
+
+M3 最终验收需由实际 A/B 实现跑公开数据。90 mm 附签在 3.0 应为 `pass`、3.1 应为 `reject`，79 mm 两版均应为 `pass`。三个公开标注目标使用官方 `validate_annotations.py` 在独立进程对照参考，核对值及类型、状态、整条规则的标签、材料、源页和 `IoU≥0.5`。
+
+A 的 B001 入口接齐后，可运行 `python -B tools/check_b001_team.py --out runs/b001-team.json`。它用 v1.1 的合成 BResult 调用真实 A 判定和 C 流水线，覆盖双标签、连接可见/未知及 90 mm、79 mm 双版本边界。任一预期不符时返回非零，报告保留实际原因码。真实 OCR 验收继续使用公开图片。
+
+## 7. 结论质量评估
+
+在设置了 `O2_OFFICIAL_DIR` 的环境中传入同一批审核任务、预测和公开自评参考。下面的命令使用官方参考预测核对评分算法。评估团队实现时，将 `--outputs` 替换为本次 `infer` 的输出，并使用新的报告路径。
+
+```bash
+dev_data="$O2_OFFICIAL_DIR/03_公开开发集"
+python -B app.py evaluate --plugin quality --inputs "$dev_data/inputs/audit_inputs.jsonl" --outputs "$dev_data/reference_predictions.jsonl" --references "$dev_data/references/audit_gold.jsonl" --out runs/quality-reference.json
+```
+
+`quality` 调用官方 1.3.1 `quality.metric`，按预定单元统计联合正确率、机审率和 Q。报告列出每个单元的规则版本、正确性、缺失或非法等状态。加 `--baseline-outputs 旧预测.jsonl` 后，`metrics.comparison` 汇总修复、新增错误与正确性未变数量，`diagnostics[].change` 可回查具体单元。两份预测均按同一套任务、规则版本和参考核对。
+
+每个插件在 `plugins/<插件ID>.json` 注册，也可用 `--plugin-dir` 指定另一注册目录。清单字段见 [quality.json](plugins/quality.json)，入口签名为 `evaluate(inputs, outputs, references, context)`。设置 `"enabled": false` 跳过调用。重复传入 `--plugin` 时，各插件独立执行，批量结果保存在 `reports`。任何插件失败都会留下错误报告并使批次返回非零。
+
+本地运行器为每个插件创建独立进程和临时工作目录，传入 JSON 副本并检测输入改动。可用 `PLUGIN_TIMEOUT_SECONDS` 设置本次调用时限。需要限制文件系统权限或网络访问时，由评测环境提供只读挂载等操作系统级隔离。正式评测标签由组织方保管。B 的证据内容插件待注册验收。
+
+## 8. 反馈候选与版本恢复
+
+`iterate` 校验反馈的 `base_artifact_sha256` 与完整 baseline 目录相等，核对反馈单元与 repair 输入后，把候选写入新目录。
+
+```bash
+python -B app.py iterate --base BASELINE_DIR --feedback FEEDBACK_JSON --input REPAIR_JSONL --out CANDIDATE_DIR
+```
+
+在建设配置中设置 `"iteration_decider": "模块:函数"`，由 A 实现 `decide(feedback, inputs, artifacts)`。三个参数使用独立副本，`artifacts` 按 `(rule_id, rule_version)` 索引冻结规则及配置。返回的 `decisions` 对每个 packet 记录 `accept/reject/defer`、`reason` 和 `rule_citations`。每条引用包含 `rule_id`、`rule_version` 和原文中的 `quote`。可执行配置更新放在 `updates`，每项包含 `rule_id`、`rule_version`、完整新 `config` 和支撑改动的 `packet_ids`。更新必须绑定同规则版本的已采纳反馈。
+
+没有配置决策适配器时，建议逐条记为 `defer`，生成 `no_change` 候选并保留原 policy。实际改动记录在候选的 `iteration_report.json`，无关规则复用原产物哈希。整体目录哈希会包含这份报告。迭代过程分需 A 提供逐条判断和原文依据。
+
+开发阶段可用独立评估进程检查公开 repair/protected 回归。把两组任务合成 `ALL_INPUTS`，对应公开参考放入 `PUBLIC_REFERENCES`，baseline 与 candidate 分别在同一批任务上生成预测。
+
+```bash
+python -B app.py evaluate --plugin iteration_gate --inputs ALL_INPUTS --outputs CANDIDATE_OUTPUTS --references PUBLIC_REFERENCES --baseline-outputs BASELINE_OUTPUTS --repair-inputs REPAIR_JSONL --out GATE_REPORT_JSON
+```
+
+报告按官方 `quality.gate` 检查保护集新增联合错误、repair 准确率及执行失败与缺失，返回 `promotion_eligible`。正式候选选用由组织方验证和记录。
+
+版本库把完整产物复制到内容哈希目录，以 SQLite 保存活动版本和历史。下列命令中的 SHA 是注册命令返回的产物根哈希。重复注册同一目录复用同一记录。
+
+```bash
+python -B app.py version --store VERSION_STORE register --artifacts BASELINE_DIR
+python -B app.py version --store VERSION_STORE register --artifacts CANDIDATE_DIR
+python -B app.py version --store VERSION_STORE activate --sha256 BASELINE_SHA
+python -B app.py version --store VERSION_STORE activate --sha256 CANDIDATE_SHA --expected-active BASELINE_SHA
+python -B app.py version --store VERSION_STORE rollback --sha256 BASELINE_SHA --expected-active CANDIDATE_SHA
+python -B app.py version --store VERSION_STORE list
+```
+
+`infer` 和 `annotate` 的 `--artifacts` 可直接指向 `VERSION_STORE`，两者读取同一活动快照并重新核对完整根哈希。`--expected-active` 可在其他操作已经切换版本时拒绝过期请求。发布前仍需同步冻结源码、适配器和运行环境，并由队友在目标环境复现。

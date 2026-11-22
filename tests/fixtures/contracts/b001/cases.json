@@ -1,0 +1,243 @@
+[
+  {
+    "name": "split_fields_across_two_labels",
+    "context": {
+      "audit_unit_id": "mock_b001_split_unit",
+      "sample_id": "mock_b001_split_sample",
+      "rule_id": "B001",
+      "rule_version": "3.0",
+      "review_date": "2026-01-31",
+      "metadata": {
+        "market": "Q",
+        "category": "桌面灯",
+        "power_mode": "可充电",
+        "declared_model": "EDU-753",
+        "package_longest_edge_mm": 150
+      },
+      "materials": [
+        {"material_id": "split_package_photo", "role": "package_photos", "relative_path": "assets/split_package.png", "media_type": "image/png", "page_index": 1},
+        {"material_id": "split_certificate_page", "role": "certificate_pages", "relative_path": "assets/certificate.png", "media_type": "image/png", "page_index": 1}
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_b001_split_unit",
+      "execution_status": "completed",
+      "facts": [
+        {"key": "model", "status": "observed", "value": "EDU-753", "object_id": "left_label", "evidence_refs": ["split_left"]},
+        {"key": "material_number", "status": "absent", "value": null, "object_id": "left_label", "evidence_refs": ["split_left"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "left_label", "evidence_refs": ["split_left"]},
+        {"key": "model", "status": "absent", "value": null, "object_id": "right_label", "evidence_refs": ["split_right"]},
+        {"key": "material_number", "status": "observed", "value": "QLAB-184207", "object_id": "right_label", "evidence_refs": ["split_right"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "right_label", "evidence_refs": ["split_right"]},
+        {"key": "certificate_no", "status": "observed", "value": "QLAB-184207", "object_id": "certificate", "evidence_refs": ["split_certificate"]},
+        {"key": "covered_models", "status": "observed", "value": "EDU-753", "object_id": "certificate", "evidence_refs": ["split_certificate"]},
+        {"key": "valid_from", "status": "observed", "value": "2025-01-01", "object_id": "certificate", "evidence_refs": ["split_certificate"]},
+        {"key": "valid_to", "status": "observed", "value": "2027-12-31", "object_id": "certificate", "evidence_refs": ["split_certificate"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "certificate", "evidence_refs": ["split_certificate"]}
+      ],
+      "objects": [
+        {"object_id": "package", "kind": "package", "evidence_refs": ["split_package_view"]},
+        {"object_id": "left_label", "kind": "label", "evidence_refs": ["split_left"]},
+        {"object_id": "right_label", "kind": "label", "evidence_refs": ["split_right"]},
+        {"object_id": "certificate", "kind": "certificate", "evidence_refs": ["split_certificate"]}
+      ],
+      "relations": [
+        {"kind": "label_on_carrier", "from_object_id": "left_label", "to_object_id": "package", "status": "observed", "evidence_refs": ["split_left"]},
+        {"kind": "label_on_carrier", "from_object_id": "right_label", "to_object_id": "package", "status": "observed", "evidence_refs": ["split_right"]}
+      ],
+      "evidence": [
+        {"evidence_id": "split_left", "source": "package_image", "material_id": "split_package_photo", "page": 1, "bbox": [0.1, 0.25, 0.45, 0.5], "location": "包装正面左侧标签", "evidence_text": "左侧完整标签仅显示型号：EDU-753，未见材料编号或作废标记。", "confidence": null},
+        {"evidence_id": "split_right", "source": "package_image", "material_id": "split_package_photo", "page": 1, "bbox": [0.55, 0.25, 0.9, 0.5], "location": "包装正面右侧标签", "evidence_text": "右侧完整标签仅显示材料编号：QLAB-184207，未见型号或作废标记。", "confidence": null},
+        {"evidence_id": "split_package_view", "source": "package_image", "material_id": "split_package_photo", "page": 1, "bbox": null, "location": "完整包装检查视图", "evidence_text": "外包装上可见两张各有完整独立边框的标签，未见其他标签。", "confidence": null},
+        {"evidence_id": "split_certificate", "source": "certificate", "material_id": "split_certificate_page", "page": 1, "bbox": null, "location": "证明文件全页", "evidence_text": "材料编号：QLAB-184207；覆盖型号：EDU-753；有效起始日：2025-01-01；有效截止日：2027-12-31；未见作废标记。", "confidence": null}
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_b001_split_unit",
+      "execution_status": "completed",
+      "verdict": "reject",
+      "applicability": "applicable",
+      "reason_code": "fields_on_separate_labels",
+      "reason": "外包装两张完整、清晰、未作废的独立标签分别只含型号或材料编号，无法满足同一标签要求。",
+      "evidence_refs": ["split_package_view", "split_left", "split_right"],
+      "hit_rules": ["B001"],
+      "rule_results": [
+        {"rule_id": "B001", "status": "reject", "reason": "外包装两张完整、清晰、未作废的独立标签分别只含型号或材料编号，无法满足同一标签要求。", "evidence_refs": ["split_package_view", "split_left", "split_right"]}
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "reject",
+      "applicability": "applicable",
+      "reason_code": "fields_on_separate_labels",
+      "evidence": [
+        {"material_id": "split_package_photo", "page_index": 1, "fact": "外包装上可见两张各有完整独立边框的标签，未见其他标签。"},
+        {"material_id": "split_package_photo", "page_index": 1, "fact": "左侧完整标签仅显示型号：EDU-753，未见材料编号或作废标记。", "bbox": [0.1, 0.25, 0.45, 0.5]},
+        {"material_id": "split_package_photo", "page_index": 1, "fact": "右侧完整标签仅显示材料编号：QLAB-184207，未见型号或作废标记。", "bbox": [0.55, 0.25, 0.9, 0.5]}
+      ]
+    }
+  },
+  {
+    "name": "attached_tag_connection_observed",
+    "context": {
+      "audit_unit_id": "mock_b001_visible_unit",
+      "sample_id": "mock_b001_visible_sample",
+      "rule_id": "B001",
+      "rule_version": "3.1",
+      "review_date": "2026-01-31",
+      "metadata": {
+        "market": "Q",
+        "category": "桌面灯",
+        "power_mode": "可充电",
+        "declared_model": "EDU-753",
+        "package_longest_edge_mm": 79
+      },
+      "materials": [
+        {"material_id": "visible_package_photo", "role": "package_photos", "relative_path": "assets/visible_package.png", "media_type": "image/png", "page_index": 1},
+        {"material_id": "visible_certificate_page", "role": "certificate_pages", "relative_path": "assets/certificate.png", "media_type": "image/png", "page_index": 1}
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_b001_visible_unit",
+      "execution_status": "completed",
+      "facts": [
+        {"key": "model", "status": "observed", "value": "EDU-753", "object_id": "tag_label", "evidence_refs": ["visible_tag_label"]},
+        {"key": "material_number", "status": "observed", "value": "QLAB-184207", "object_id": "tag_label", "evidence_refs": ["visible_tag_label"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "tag_label", "evidence_refs": ["visible_tag_label"]},
+        {"key": "certificate_no", "status": "observed", "value": "QLAB-184207", "object_id": "certificate", "evidence_refs": ["visible_certificate"]},
+        {"key": "covered_models", "status": "observed", "value": "EDU-753", "object_id": "certificate", "evidence_refs": ["visible_certificate"]},
+        {"key": "valid_from", "status": "observed", "value": "2025-01-01", "object_id": "certificate", "evidence_refs": ["visible_certificate"]},
+        {"key": "valid_to", "status": "observed", "value": "2027-12-31", "object_id": "certificate", "evidence_refs": ["visible_certificate"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "certificate", "evidence_refs": ["visible_certificate"]}
+      ],
+      "objects": [
+        {"object_id": "package", "kind": "package", "evidence_refs": ["visible_connection_view"]},
+        {"object_id": "tag", "kind": "tag", "evidence_refs": ["visible_connection_view"]},
+        {"object_id": "tag_label", "kind": "label", "evidence_refs": ["visible_tag_label"]},
+        {"object_id": "certificate", "kind": "certificate", "evidence_refs": ["visible_certificate"]}
+      ],
+      "relations": [
+        {"kind": "label_on_carrier", "from_object_id": "tag_label", "to_object_id": "tag", "status": "observed", "evidence_refs": ["visible_tag_label"]},
+        {"kind": "tag_attached_to_package", "from_object_id": "tag", "to_object_id": "package", "status": "observed", "evidence_refs": ["visible_connection_view"]}
+      ],
+      "evidence": [
+        {"evidence_id": "visible_tag_label", "source": "package_image", "material_id": "visible_package_photo", "page": 1, "bbox": [0.64, 0.29, 0.94, 0.6], "location": "附签上的同一张完整标签", "evidence_text": "型号：EDU-753；材料编号：QLAB-184207；未见作废标记。", "confidence": null},
+        {"evidence_id": "visible_connection_view", "source": "package_image", "material_id": "visible_package_photo", "page": 1, "bbox": null, "location": "包装与附签的同框全景", "evidence_text": "同图可追踪连接件从附签穿孔到包装固定点的完整路径；未见外包装直接印制或粘贴标签。", "confidence": null},
+        {"evidence_id": "visible_certificate", "source": "certificate", "material_id": "visible_certificate_page", "page": 1, "bbox": null, "location": "证明文件全页", "evidence_text": "材料编号：QLAB-184207；覆盖型号：EDU-753；有效起始日：2025-01-01；有效截止日：2027-12-31；未见作废标记。", "confidence": null}
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_b001_visible_unit",
+      "execution_status": "completed",
+      "verdict": "pass",
+      "applicability": "applicable",
+      "reason_code": "requirements_met",
+      "reason": "79 mm 包装可使用附签。实拍同图可见其与包装的连接；同一标签的两个字段和证明文件均符合。",
+      "evidence_refs": ["visible_tag_label", "visible_connection_view", "visible_certificate"],
+      "hit_rules": [],
+      "rule_results": [
+        {"rule_id": "B001", "status": "pass", "reason": "79 mm 包装可使用附签。实拍同图可见其与包装的连接；同一标签的两个字段和证明文件均符合。", "evidence_refs": ["visible_tag_label", "visible_connection_view", "visible_certificate"]}
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "pass",
+      "applicability": "applicable",
+      "reason_code": "requirements_met",
+      "evidence": [
+        {"material_id": "visible_package_photo", "page_index": 1, "fact": "型号：EDU-753；材料编号：QLAB-184207；未见作废标记。", "bbox": [0.64, 0.29, 0.94, 0.6]},
+        {"material_id": "visible_package_photo", "page_index": 1, "fact": "同图可追踪连接件从附签穿孔到包装固定点的完整路径；未见外包装直接印制或粘贴标签。"},
+        {"material_id": "visible_certificate_page", "page_index": 1, "fact": "材料编号：QLAB-184207；覆盖型号：EDU-753；有效起始日：2025-01-01；有效截止日：2027-12-31；未见作废标记。"}
+      ]
+    }
+  },
+  {
+    "name": "attached_tag_connection_unknown",
+    "context": {
+      "audit_unit_id": "mock_b001_occluded_unit",
+      "sample_id": "mock_b001_occluded_sample",
+      "rule_id": "B001",
+      "rule_version": "3.1",
+      "review_date": "2026-01-31",
+      "metadata": {
+        "market": "Q",
+        "category": "桌面灯",
+        "power_mode": "可充电",
+        "declared_model": "EDU-753",
+        "package_longest_edge_mm": 79
+      },
+      "materials": [
+        {"material_id": "occluded_package_photo", "role": "package_photos", "relative_path": "assets/occluded_package.png", "media_type": "image/png", "page_index": 1},
+        {"material_id": "occluded_certificate_page", "role": "certificate_pages", "relative_path": "assets/certificate.png", "media_type": "image/png", "page_index": 1}
+      ]
+    },
+    "b_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_b001_occluded_unit",
+      "execution_status": "completed",
+      "facts": [
+        {"key": "model", "status": "observed", "value": "EDU-753", "object_id": "tag_label", "evidence_refs": ["occluded_tag_label"]},
+        {"key": "material_number", "status": "observed", "value": "QLAB-184207", "object_id": "tag_label", "evidence_refs": ["occluded_tag_label"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "tag_label", "evidence_refs": ["occluded_tag_label"]},
+        {"key": "certificate_no", "status": "observed", "value": "QLAB-184207", "object_id": "certificate", "evidence_refs": ["occluded_certificate"]},
+        {"key": "covered_models", "status": "observed", "value": "EDU-753", "object_id": "certificate", "evidence_refs": ["occluded_certificate"]},
+        {"key": "valid_from", "status": "observed", "value": "2025-01-01", "object_id": "certificate", "evidence_refs": ["occluded_certificate"]},
+        {"key": "valid_to", "status": "observed", "value": "2027-12-31", "object_id": "certificate", "evidence_refs": ["occluded_certificate"]},
+        {"key": "void_mark", "status": "absent", "value": null, "object_id": "certificate", "evidence_refs": ["occluded_certificate"]}
+      ],
+      "objects": [
+        {"object_id": "package", "kind": "package", "evidence_refs": ["occluded_connection_view"]},
+        {"object_id": "tag", "kind": "tag", "evidence_refs": ["occluded_connection_view"]},
+        {"object_id": "tag_label", "kind": "label", "evidence_refs": ["occluded_tag_label"]},
+        {"object_id": "certificate", "kind": "certificate", "evidence_refs": ["occluded_certificate"]}
+      ],
+      "relations": [
+        {"kind": "label_on_carrier", "from_object_id": "tag_label", "to_object_id": "tag", "status": "observed", "evidence_refs": ["occluded_tag_label"]},
+        {"kind": "tag_attached_to_package", "from_object_id": "tag", "to_object_id": "package", "status": "unknown", "evidence_refs": ["occluded_connection_view"]}
+      ],
+      "evidence": [
+        {"evidence_id": "occluded_tag_label", "source": "package_image", "material_id": "occluded_package_photo", "page": 1, "bbox": [0.64, 0.29, 0.94, 0.6], "location": "附签上的同一张完整标签", "evidence_text": "型号：EDU-753；材料编号：QLAB-184207；未见作废标记。", "confidence": null},
+        {"evidence_id": "occluded_connection_view", "source": "package_image", "material_id": "occluded_package_photo", "page": 1, "bbox": null, "location": "包装与附签的同框全景", "evidence_text": "同图可见附签和包装，遮挡物覆盖两者之间的连接区域；未见外包装直接印制或粘贴标签。", "confidence": null},
+        {"evidence_id": "occluded_certificate", "source": "certificate", "material_id": "occluded_certificate_page", "page": 1, "bbox": null, "location": "证明文件全页", "evidence_text": "材料编号：QLAB-184207；覆盖型号：EDU-753；有效起始日：2025-01-01；有效截止日：2027-12-31；未见作废标记。", "confidence": null}
+      ],
+      "missing_materials": [],
+      "conflicts": [],
+      "warnings": []
+    },
+    "a_result": {
+      "schema_version": "team-0.2",
+      "unit_id": "mock_b001_occluded_unit",
+      "execution_status": "completed",
+      "verdict": "ambiguous",
+      "applicability": "applicable",
+      "reason_code": "tag_connection_unknown",
+      "reason": "79 mm 包装可使用附签，且标签和证明文件字段均可核对，但连接区域被遮挡，无法确认附签是否固定在包装上。",
+      "evidence_refs": ["occluded_tag_label", "occluded_connection_view", "occluded_certificate"],
+      "hit_rules": [],
+      "rule_results": [
+        {"rule_id": "B001", "status": "ambiguous", "reason": "79 mm 包装可使用附签，且标签和证明文件字段均可核对，但连接区域被遮挡，无法确认附签是否固定在包装上。", "evidence_refs": ["occluded_tag_label", "occluded_connection_view", "occluded_certificate"]}
+      ]
+    },
+    "expected": {
+      "execution_status": "completed",
+      "label": "ambiguous",
+      "applicability": "applicable",
+      "reason_code": "tag_connection_unknown",
+      "evidence": [
+        {"material_id": "occluded_package_photo", "page_index": 1, "fact": "型号：EDU-753；材料编号：QLAB-184207；未见作废标记。", "bbox": [0.64, 0.29, 0.94, 0.6]},
+        {"material_id": "occluded_package_photo", "page_index": 1, "fact": "同图可见附签和包装，遮挡物覆盖两者之间的连接区域；未见外包装直接印制或粘贴标签。"},
+        {"material_id": "occluded_certificate_page", "page_index": 1, "fact": "材料编号：QLAB-184207；覆盖型号：EDU-753；有效起始日：2025-01-01；有效截止日：2027-12-31；未见作废标记。"}
+      ]
+    }
+  }
+]
