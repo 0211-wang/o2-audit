@@ -31,7 +31,7 @@ class IterationTests(unittest.TestCase):
         self.feedback = self.root / "feedback.json"
         self.store = self.root / "versions"
         fixtures = PROJECT / "tests/fixtures/contracts/r014"
-        self.task = json.loads((fixtures / "cases.json").read_text())[0]["context"]
+        self.task = json.loads((fixtures / "cases.json").read_text(encoding="utf-8"))[0]["context"]
         self.inputs.write_text(json.dumps(self.task) + "\n")
         shutil.copytree(fixtures / "assets", self.root / "assets")
         (self.root / "adapters.py").write_text(

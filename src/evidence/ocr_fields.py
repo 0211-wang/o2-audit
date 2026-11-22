@@ -18,11 +18,13 @@ Contract rules implemented here:
 - §8.4  Every fact carries evidence_refs pointing to evidence emitted in this
         unit; unreadable facts keep evidence for the unreadable region.
 
-Known heuristic limitation (documented, not hidden): same_label / carrier /
-tag_link_visible are keyword+geometry heuristics over OCR lines. The official
-口径 (规则口径补充说明) requires per-label independence ("同一图片可能包含多张
-独立标签"); the bbox-distance heuristic approximates "same label boundary" but
-cannot fully separate multiple labels in one image yet.
+Label independence (official 口径 "同一图片可能包含多张独立标签") is
+implemented via spatial clustering: OCR lines of one photo are grouped into
+label clusters (``_cluster_observations``); every cluster becomes its own
+``label`` object with dedicated evidence, and every fact read from a line
+carries that cluster's ``object_id``. same_label is a per-cluster verdict:
+"true" when model+material_number share a cluster, "false" when they only
+appear in different clusters.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ _UNKNOWN = FACT_STATUS_UNKNOWN
 
 _COMPAT_MODEL = re.compile(r"兼容型号\s*[:：]?\s*(?P<value>\S+)")
 _OLD_MODEL = re.compile(r"(?:旧型号|原型号)\s*[:：]?\s*(?P<value>\S+)")
+_COVERED_MODEL = re.compile(r"覆盖型号\s*[:：]?\s*(?P<value>\S+)")
 _MODEL = re.compile(r"(?:型号|Model|MODEL)\s*[:：]?\s*(?P<value>\S+)")
 _MATERIAL_NUMBER = re.compile(
     r"(?:材料编号|材料号|Material\s*No\.?|Material)\s*[:：]?\s*(?P<value>\S+)",
@@ -126,21 +129,46 @@ def _iter_dates(text: str):
         pos = idx + len(kw) + match.end()
 
 
-def _same_label_value(model_bbox, material_bbox) -> str:
-    """Geometry heuristic: two fields share one label boundary (§8.8)."""
-    if model_bbox is None or material_bbox is None:
-        return "false"
-    ix = max(0.0, min(model_bbox[2], material_bbox[2]) - max(model_bbox[0], material_bbox[0]))
-    iy = max(0.0, min(model_bbox[3], material_bbox[3]) - max(model_bbox[1], material_bbox[1]))
-    if ix > 0 and iy > 0:
-        return "true"
-    mcx = (model_bbox[0] + model_bbox[2]) / 2
-    mcy = (model_bbox[1] + model_bbox[3]) / 2
-    pcx = (material_bbox[0] + material_bbox[2]) / 2
-    pcy = (material_bbox[1] + material_bbox[3]) / 2
-    if ((mcx - pcx) ** 2 + (mcy - pcy) ** 2) ** 0.5 < 0.15:
-        return "true"
-    return "false"
+_CLUSTER_GAP = 0.15  # normalized gap below which two lines share one label
+
+
+def _union_bbox(boxes):
+    return [
+        min(box[0] for box in boxes),
+        min(box[1] for box in boxes),
+        max(box[2] for box in boxes),
+        max(box[3] for box in boxes),
+    ]
+
+
+def _cluster_observations(observations) -> list[list[int]]:
+    """Group OCR lines into spatial clusters, one per independent label.
+
+    The official 口径 requires per-label independence ("同一图片可能包含
+    多张独立标签"). Lines are clustered greedily: a line joins the first
+    cluster whose union box is within ``_CLUSTER_GAP`` on both axes (a
+    negative gap means the boxes overlap). Lines without a usable bbox stay
+    cluster-less. Returns one list of line indices per cluster.
+    """
+    clusters: list[list[int]] = []
+    unions: list[list[float]] = []
+    for index, (_, bbox, _) in enumerate(observations):
+        if bbox is None:
+            continue
+        target = None
+        for number, union in enumerate(unions):
+            gap_x = max(union[0] - bbox[2], bbox[0] - union[2])
+            gap_y = max(union[1] - bbox[3], bbox[1] - union[3])
+            if gap_x <= _CLUSTER_GAP and gap_y <= _CLUSTER_GAP:
+                target = number
+                break
+        if target is None:
+            clusters.append([index])
+            unions.append([bbox[0], bbox[1], bbox[2], bbox[3]])
+        else:
+            clusters[target].append(index)
+            unions[target] = _union_bbox([unions[target], bbox])
+    return clusters
 
 
 def _carrier_value(observations) -> tuple[Optional[str], Optional[int]]:
@@ -167,11 +195,30 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
 
     ``observations`` is the list of (text, normalized bbox, confidence) for
     every OCR line of this photo (not only batch-number lines).
+
+    Role awareness (C's B001 contract, src/pipeline.py ``_check_b001_extract``):
+    - package/tag photos are split into spatial label clusters; every cluster
+      becomes its own ``label`` object with dedicated evidence, bound to the
+      carrier object through a ``label_on_carrier`` relation;
+    - certificate_pages yield a ``certificate`` object and the certificate
+      vocabulary (certificate_no, covered_models, valid_from/valid_to);
+    - every extended fact carries ``object_id`` referencing an emitted object,
+      so facts stay attributable to the specific label they were read from.
     """
     facts = result["facts"]
     evidence = result["evidence"]
     material_id = photo["material_id"]
     page = photo["page_index"]
+    role = photo.get("role") or "package_photos"
+    objects = result.setdefault("objects", [])
+    relations = result.setdefault("relations", [])
+
+    if role == "certificate_pages":
+        source = "certificate"
+        field_location = "证明文件字段行"
+    else:
+        source = "package_image"
+        field_location = "包装照片字段行"
 
     counter = len(evidence)
 
@@ -181,7 +228,7 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         evidence_id = f"field_{counter}"
         evidence.append({
             "evidence_id": evidence_id,
-            "source": "package_image",
+            "source": source,
             "material_id": material_id,
             "page": page,
             "bbox": bbox,
@@ -196,46 +243,138 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         "；".join(texts) if texts else "整张照片未识别到文字。",
         None,
         None,
-        "整张包装照片",
+        "证明文件全页" if role == "certificate_pages" else "整张包装照片",
     )
+
+    # ---- label clustering: every spatially separated label gets its own
+    # object and its own evidence row (同图两张标签需要各自的对象和证据).
+    clusters = _cluster_observations(observations)
+    cluster_of_line: dict[int, str] = {}
+    cluster_evidence: dict[str, str] = {}
+    if role != "certificate_pages":
+        for number, members in enumerate(clusters):
+            label_id = f"{material_id}_label{number + 1}"
+            for line_index in members:
+                cluster_of_line[line_index] = label_id
+            union = _union_bbox([observations[i][1] for i in members])
+            cluster_text = "；".join(
+                observations[i][0] for i in members if observations[i][0].strip()
+            )
+            eid = make_evidence(
+                cluster_text or "标签区域未识别到文字。",
+                union,
+                None,
+                f"标签区域{number + 1}",
+            )
+            cluster_evidence[label_id] = eid
+
+    # ---- objects (C's B001 contract)
+    if role == "certificate_pages":
+        object_id = f"{material_id}_certificate"
+        objects.append({
+            "object_id": object_id,
+            "kind": "certificate",
+            "evidence_refs": [image_eid],
+        })
+    else:
+        carrier_kind = "tag" if role == "tag_photos" else "package"
+        carrier_id = f"{material_id}_{carrier_kind}"
+        if clusters:
+            for number, members in enumerate(clusters):
+                label_id = f"{material_id}_label{number + 1}"
+                objects.append({
+                    "object_id": label_id,
+                    "kind": "label",
+                    "evidence_refs": [cluster_evidence[label_id]],
+                })
+                relations.append({
+                    "kind": "label_on_carrier",
+                    "from_object_id": label_id,
+                    "to_object_id": carrier_id,
+                    "status": "observed",
+                    "evidence_refs": [cluster_evidence[label_id]],
+                })
+        else:
+            object_id = f"{material_id}_label"
+            objects.append({
+                "object_id": object_id,
+                "kind": "label",
+                "evidence_refs": [image_eid],
+            })
+            relations.append({
+                "kind": "label_on_carrier",
+                "from_object_id": object_id,
+                "to_object_id": carrier_id,
+                "status": "observed",
+                "evidence_refs": [image_eid],
+            })
+        objects.append({
+            "object_id": carrier_id,
+            "kind": carrier_kind,
+            "evidence_refs": [image_eid],
+        })
+    # Default owner for facts whose OCR line carries no usable bbox: the
+    # first label cluster for package photos, otherwise the emitted object.
+    if role != "certificate_pages" and clusters:
+        fallback_object = f"{material_id}_label1"
+    else:
+        fallback_object = object_id
 
     field_hits: dict[str, list] = {}
 
-    # ---- field facts: model family + material_number (multiple per line ok)
-    for text, bbox, confidence in observations:
+    # ---- field facts: model family + material/certificate number (multiple per line ok)
+    for line_index, (text, bbox, confidence) in enumerate(observations):
+        owner = cluster_of_line.get(line_index, fallback_object)
         if _COMPAT_MODEL.search(text):
             key, pattern = "model_compatible", _COMPAT_MODEL
         elif _OLD_MODEL.search(text):
             key, pattern = "old_model", _OLD_MODEL
+        elif _COVERED_MODEL.search(text):
+            key, pattern = "covered_models", _COVERED_MODEL
         elif _MODEL.search(text):
             key, pattern = "model", _MODEL
         else:
             key, pattern = None, None
         if key is not None:
             value = pattern.search(text).group("value")
-            eid = make_evidence(text, bbox, confidence, "包装照片字段行")
-            facts.append({"key": key, "status": _OBSERVED, "value": value, "evidence_refs": [eid]})
-            field_hits.setdefault(key, []).append((bbox, eid))
-        material = _MATERIAL_NUMBER.search(text)
-        if material is not None:
-            eid = make_evidence(text, bbox, confidence, "包装照片字段行")
+            eid = make_evidence(text, bbox, confidence, field_location)
             facts.append({
-                "key": "material_number",
+                "key": key, "status": _OBSERVED, "value": value,
+                "object_id": owner, "evidence_refs": [eid],
+            })
+            field_hits.setdefault(key, []).append((bbox, eid, owner))
+        if role == "certificate_pages":
+            number_pattern, number_key = _MATERIAL_NUMBER, "certificate_no"
+        else:
+            number_pattern, number_key = _MATERIAL_NUMBER, "material_number"
+        material = number_pattern.search(text)
+        if material is not None:
+            eid = make_evidence(text, bbox, confidence, field_location)
+            facts.append({
+                "key": number_key,
                 "status": _OBSERVED,
                 "value": material.group("value"),
+                "object_id": owner,
                 "evidence_refs": [eid],
             })
-            field_hits.setdefault("material_number", []).append((bbox, eid))
+            field_hits.setdefault(number_key, []).append((bbox, eid, owner))
 
     # ---- date facts: longest-first prefixes, split keys (§8.6/§8.9)
-    for text, _, _ in observations:
-        for key, value, source in _iter_dates(text):
+    for line_index, (text, _, _) in enumerate(observations):
+        owner = cluster_of_line.get(line_index, fallback_object)
+        for key, value, source_text in _iter_dates(text):
             if value is None:
-                eid = make_evidence(source, None, None, "日期字段行（值不可读）")
-                facts.append({"key": key, "status": _UNREADABLE, "value": None, "evidence_refs": [eid]})
+                eid = make_evidence(source_text, None, None, "日期字段行（值不可读）")
+                facts.append({
+                    "key": key, "status": _UNREADABLE, "value": None,
+                    "object_id": owner, "evidence_refs": [eid],
+                })
             else:
-                eid = make_evidence(source, None, None, "日期字段行")
-                facts.append({"key": key, "status": _OBSERVED, "value": value, "evidence_refs": [eid]})
+                eid = make_evidence(source_text, None, None, "日期字段行")
+                facts.append({
+                    "key": key, "status": _OBSERVED, "value": value,
+                    "object_id": owner, "evidence_refs": [eid],
+                })
 
     # ---- void_mark: never filtered out (§8.2), independent fact
     void_hit = None
@@ -243,45 +382,79 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         if _VOID_PATTERN.search(text):
             void_hit = index
             break
-    if not texts:
-        facts.append({"key": "void_mark", "status": _UNREADABLE, "value": None, "evidence_refs": [image_eid]})
-    elif void_hit is not None:
+    if void_hit is not None:
         text, bbox, confidence = observations[void_hit]
         eid = make_evidence(text, bbox, confidence, "作废标记行")
-        facts.append({"key": "void_mark", "status": _OBSERVED, "value": "true", "evidence_refs": [eid]})
+        facts.append({
+            "key": "void_mark", "status": _OBSERVED, "value": "true",
+            "object_id": cluster_of_line.get(void_hit, fallback_object),
+            "evidence_refs": [eid],
+        })
+    elif not texts:
+        facts.append({
+            "key": "void_mark", "status": _UNREADABLE, "value": None,
+            "object_id": fallback_object, "evidence_refs": [image_eid],
+        })
     else:
-        facts.append({"key": "void_mark", "status": _OBSERVED, "value": "false", "evidence_refs": [image_eid]})
+        # no void keyword anywhere: report false per independent label
+        owners = sorted(set(cluster_of_line.values())) or [fallback_object]
+        for owner in owners:
+            facts.append({
+                "key": "void_mark", "status": _OBSERVED, "value": "false",
+                "object_id": owner, "evidence_refs": [image_eid],
+            })
+
+    if role == "certificate_pages":
+        return
 
     # ---- relation facts folded into facts (§8.1), never a relations dict
     carrier_value, carrier_index = _carrier_value(observations)
     if carrier_value is None:
-        facts.append({"key": "carrier", "status": _UNKNOWN, "value": None, "evidence_refs": [image_eid]})
+        facts.append({
+            "key": "carrier", "status": _UNKNOWN, "value": None,
+            "object_id": carrier_id, "evidence_refs": [image_eid],
+        })
     else:
         text, bbox, confidence = observations[carrier_index]
         eid = make_evidence(text, bbox, confidence, "载体关键词行")
-        facts.append({"key": "carrier", "status": _OBSERVED, "value": carrier_value, "evidence_refs": [eid]})
+        facts.append({
+            "key": "carrier", "status": _OBSERVED, "value": carrier_value,
+            "object_id": carrier_id, "evidence_refs": [eid],
+        })
 
+    # same_label is judged per label cluster (§169 of team_a_r014.md allows
+    # one fact per label group): a cluster carrying both the model and the
+    # material number yields "true"; when the two fields only ever appear in
+    # different clusters the result is "false" (同图两张标签各自独立).
     model_hits = field_hits.get("model", [])
     material_hits = field_hits.get("material_number", [])
     if model_hits and material_hits:
-        (model_bbox, model_eid), (material_bbox, material_eid) = model_hits[0], material_hits[0]
-        if model_bbox is not None and material_bbox is not None:
-            facts.append({
-                "key": "same_label",
-                "status": _OBSERVED,
-                "value": _same_label_value(model_bbox, material_bbox),
-                "evidence_refs": [model_eid, material_eid],
-            })
+        model_clusters = {hit[2] for hit in model_hits}
+        material_clusters = {hit[2] for hit in material_hits}
+        shared = model_clusters & material_clusters
+        if shared:
+            for owner in sorted(shared, key=str):
+                refs = [
+                    eid for _, eid, hit_owner in model_hits + material_hits
+                    if hit_owner == owner
+                ]
+                facts.append({
+                    "key": "same_label", "status": _OBSERVED, "value": "true",
+                    "object_id": owner, "evidence_refs": refs,
+                })
         else:
+            owner = sorted(model_clusters | material_clusters, key=str)[0]
             facts.append({
-                "key": "same_label",
-                "status": _UNREADABLE,
-                "value": None,
-                "evidence_refs": [model_eid, material_eid],
+                "key": "same_label", "status": _OBSERVED, "value": "false",
+                "object_id": owner,
+                "evidence_refs": [hit[1] for hit in model_hits + material_hits],
             })
     elif model_hits or material_hits:
-        present = model_hits[0][1] if model_hits else material_hits[0][1]
-        facts.append({"key": "same_label", "status": _UNREADABLE, "value": None, "evidence_refs": [present]})
+        present = model_hits[0] if model_hits else material_hits[0]
+        facts.append({
+            "key": "same_label", "status": _UNREADABLE, "value": None,
+            "object_id": present[2], "evidence_refs": [present[1]],
+        })
 
     if carrier_value == "attached_tag":
         link_hit = None
@@ -292,6 +465,12 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
         if link_hit is not None:
             text, bbox, confidence = observations[link_hit]
             eid = make_evidence(text, bbox, confidence, "连接件可见行")
-            facts.append({"key": "tag_link_visible", "status": _OBSERVED, "value": "true", "evidence_refs": [eid]})
+            facts.append({
+                "key": "tag_link_visible", "status": _OBSERVED, "value": "true",
+                "object_id": carrier_id, "evidence_refs": [eid],
+            })
         else:
-            facts.append({"key": "tag_link_visible", "status": _OBSERVED, "value": "false", "evidence_refs": [image_eid]})
+            facts.append({
+                "key": "tag_link_visible", "status": _OBSERVED, "value": "false",
+                "object_id": carrier_id, "evidence_refs": [image_eid],
+            })
