@@ -603,6 +603,70 @@ class ObjectLayerTests(unittest.TestCase):
         self.assertEqual("reject", result["verdict"], result["reason"])
         self.assertEqual("valid_label_missing", result["reason_code"])
 
+    def test_a_valid_label_beside_a_voided_old_label_on_one_page_still_passes(self):
+        # 同一张实拍图上并排贴着新的有效标签和作废旧标签：作废只对该标签对象生效，
+        # 按页面（material）作废会把有效标签一起排除，误判 reject。
+        facts = label_facts(
+            ("new_label", "old_label"),
+            {"new_label": "QLAB-753826", "old_label": "QLAB-111111"},
+            voided=("old_label",),
+        ) + certificate_facts()
+        result = self._judge(
+            version="3.0", size=150, label_ids=("new_label", "old_label"),
+            carrier="pkg", facts=facts,
+        )
+        self.assertEqual("pass", result["verdict"], result["reason"])
+        self.assertEqual("requirements_met", result["reason_code"])
+
+    def test_an_unreadable_model_does_not_hide_a_confirmed_number_violation(self):
+        # 型号被遮挡只是「未知」，材料编号已确认形态非法是「不满足」；总则要求
+        # 确证的不满足项优先，不能被另一个字段的未知降级成 ambiguous。
+        facts = [
+            object_fact("model", None, "pkg_label", status="unreadable"),
+            object_fact("material_number", "QLAB-75382", "pkg_label"),
+        ] + certificate_facts()
+        result = self._judge(version="3.0", size=150, carrier="pkg", facts=facts)
+        self.assertEqual("reject", result["verdict"], result["reason"])
+        self.assertEqual("material_number_invalid", result["reason_code"])
+
+    def test_a_permitted_tag_with_an_unconfirmed_connection_is_ambiguous(self):
+        # 90 mm 在 3.0 下允许用附签，但连接关系无法确认 -> 证据不足，不是 reject。
+        result = self._judge(version="3.0", size=90, link_status="unknown")
+        self.assertEqual("ambiguous", result["verdict"], result["reason"])
+        self.assertEqual("tag_connection_unknown", result["reason_code"])
+
+    def test_a_ninety_millimetre_tag_passes_under_3_0(self):
+        result = self._judge(version="3.0", size=90)
+        self.assertEqual("pass", result["verdict"], result["reason"])
+
+    def test_a_ninety_millimetre_tag_is_rejected_under_3_1(self):
+        result = self._judge(version="3.1", size=90)
+        self.assertEqual("reject", result["verdict"], result["reason"])
+        self.assertEqual("tag_not_allowed", result["reason_code"])
+
+    def test_a_seventy_nine_millimetre_tag_passes_under_both_versions(self):
+        for version in ("3.0", "3.1"):
+            with self.subTest(version=version):
+                result = self._judge(version=version, size=79)
+                self.assertEqual("pass", result["verdict"], result["reason"])
+
+    def test_a_label_scoped_carrier_fact_wins_over_the_carrier_relation(self):
+        # 取信规则：同一对象上，B 的抽取事实 > v1.1 relations 的端点推断。
+        facts = label_facts() + certificate_facts() + [
+            object_fact("carrier", "attached_tag", "pkg_label", ref="ev-pkg"),
+        ]
+        result = self._judge(version="3.1", size=90, carrier="pkg", facts=facts)
+        self.assertEqual("reject", result["verdict"], result["reason"])
+        self.assertEqual("tag_not_allowed", result["reason_code"])
+
+    def test_a_label_scoped_package_fact_overrides_a_tag_relation(self):
+        facts = label_facts() + certificate_facts() + [
+            object_fact("carrier", "outer_package", "pkg_label", ref="ev-pkg"),
+        ]
+        result = self._judge(version="3.1", size=90, carrier="tag", facts=facts)
+        self.assertEqual("pass", result["verdict"], result["reason"])
+        self.assertEqual("requirements_met", result["reason_code"])
+
     def test_the_threshold_comes_from_the_policy_config(self):
         artifact = make_artifact(
             "3.1", config={"rules": {"B001": {"thresholds_mm": {"3.1": 200}}}},

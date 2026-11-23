@@ -7,6 +7,8 @@ purpose — B's typed facts and B's raw evidence text — because the judge has 
 survive whichever the extractor manages to produce.
 """
 
+import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -442,6 +444,58 @@ class R041DualWeightTests(unittest.TestCase):
         ]
         self.assertEqual(("ambiguous", "weight_unreadable"), verdict(judge(context, evidence=evidence)))
 
+    def two_face_context(self):
+        return make_context(
+            "R041",
+            materials=[("mat-front", "package_photos"), ("mat-back", "package_photos")],
+            metadata={"material_context": {
+                "mat-front": {"face_id": "front"},
+                "mat-back": {"face_id": "back"},
+            }},
+        )
+
+    def test_semicolon_joined_evidence_is_split_before_parsing(self):
+        # B 会把同一页的多个字段用「；」拼进一条 evidence_text；不拆开就只认到第一个字段。
+        evidence = [
+            line_evidence("产品名称：桌面灯；标称重量：742.5 g", material_id="mat-front", evidence_id="ev-front"),
+            line_evidence("型号：EDU-753；标称重量：750 g", material_id="mat-back", evidence_id="ev-back"),
+        ]
+        self.assertEqual(("pass", "dual_weight_valid"), verdict(judge(self.two_face_context(), evidence=evidence)))
+
+    def test_joined_evidence_still_rejects_beyond_the_tolerance(self):
+        evidence = [
+            line_evidence("标称重量：750 g；颜色：白色", material_id="mat-front", evidence_id="ev-front"),
+            line_evidence("标称重量：725 g", material_id="mat-back", evidence_id="ev-back"),
+        ]
+        self.assertEqual(
+            ("reject", "weight_tolerance_exceeded"),
+            verdict(judge(self.two_face_context(), evidence=evidence)),
+        )
+
+    def test_duplicate_readings_on_one_face_are_collapsed_and_both_refs_kept(self):
+        evidence = [
+            line_evidence("标称重量：742.5 g", material_id="mat-front", evidence_id="ev-front"),
+            line_evidence("标称重量：750 g", material_id="mat-back", evidence_id="ev-back-a"),
+            line_evidence("标称重量：750 g", material_id="mat-back", evidence_id="ev-back-b"),
+        ]
+        result = judge(self.two_face_context(), evidence=evidence)
+        self.assertEqual(("pass", "dual_weight_valid"), verdict(result))
+        self.assertIn("ev-back-a", result["evidence_refs"])
+        self.assertIn("ev-back-b", result["evidence_refs"])
+
+    def test_two_different_readings_on_one_face_are_ambiguous(self):
+        evidence = [
+            line_evidence("标称重量：750 g", material_id="mat-front", evidence_id="ev-front"),
+            line_evidence("标称重量：750 g", material_id="mat-back", evidence_id="ev-back-a"),
+            line_evidence("标称重量：800 g", material_id="mat-back", evidence_id="ev-back-b"),
+        ]
+        self.assertEqual(("ambiguous", "weight_conflict"), verdict(judge(self.two_face_context(), evidence=evidence)))
+
+    def test_typed_side_facts_win_over_the_text_fallback(self):
+        facts = [fact("weight_front", "750 g"), fact("weight_back", "750 g")]
+        evidence = [line_evidence("标称重量：500 g", material_id="mat-front", evidence_id="ev-front")]
+        self.assertEqual(("pass", "dual_weight_valid"), verdict(judge(self.two_face_context(), facts, evidence)))
+
 
 class R042ProductionWindowTests(unittest.TestCase):
     """R042: 审核基准日期须在生产日之后 30 个自然日内（含首尾）。"""
@@ -473,6 +527,63 @@ class R042ProductionWindowTests(unittest.TestCase):
 
     def test_missing_production_date_ambiguous(self):
         self.assertEqual(("ambiguous", "production_date_missing"), verdict(judge(make_context("R042"), [])))
+
+
+@unittest.skipUnless(os.environ.get("O2_OFFICIAL_DIR"), "Set O2_OFFICIAL_DIR for the public development set")
+class R041PublicCaseTests(unittest.TestCase):
+    """公开开发集的四个 R041 单元：按 case_group 顺序应为 pass / reject / pass / ambiguous。"""
+
+    @classmethod
+    def setUpClass(cls):
+        base = Path(os.environ["O2_OFFICIAL_DIR"]) / "03_公开开发集"
+        cls.inputs = {}
+        with (base / "inputs" / "audit_inputs.jsonl").open(encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    item = json.loads(line)
+                    cls.inputs[item["audit_unit_id"]] = item
+        cls.gold = []
+        with (base / "references" / "audit_gold.jsonl").open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                item = json.loads(line)
+                if item.get("rule_id") == "R041":
+                    cls.gold.append(item)
+        cls.gold.sort(key=lambda item: item["case_group"])
+
+    def _evidence(self, gold):
+        evidence = []
+        for index, item in enumerate(gold["evidence"], start=1):
+            texts = [
+                visible["text"] if visible.get("readable") else "{MASK}"
+                for visible in item.get("visible_facts") or []
+            ]
+            evidence.append({
+                "evidence_id": "ev-%s-%d" % (gold["audit_unit_id"][:8], index),
+                "source": "package_photos",
+                "material_id": item["material_id"],
+                "page": item.get("page_index") or 1,
+                "bbox": [0.1, 0.1, 0.9, 0.2],
+                "location": "指定视图",
+                # B 会把同一页的字段用「；」拼成一条 evidence_text。
+                "evidence_text": "；".join(texts),
+                "confidence": 0.9,
+            })
+        return evidence
+
+    def test_the_four_public_units_reproduce_the_published_labels(self):
+        self.assertEqual(4, len(self.gold), [item["case_group"] for item in self.gold])
+        labels = []
+        for gold in self.gold:
+            context = self.inputs[gold["audit_unit_id"]]
+            result = judge(context, evidence=self._evidence(gold))
+            labels.append(result.get("verdict"))
+            self.assertEqual(
+                gold["label"], result.get("verdict"),
+                "%s %s: %s" % (gold["case_group"], gold["case_name"], result.get("reason_code")),
+            )
+        self.assertEqual(["pass", "reject", "pass", "ambiguous"], labels)
 
 
 class VersionIsolationTests(unittest.TestCase):

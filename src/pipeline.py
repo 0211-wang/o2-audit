@@ -19,6 +19,8 @@ B001_RELATION_ENDPOINTS = {
     "label_on_carrier": ("label", ("package", "tag")),
     "tag_attached_to_package": ("tag", ("package",)),
 }
+GRAPHICS_RULES = ("R025", "R026", "R027", "R028", "R029", "R030")
+"""F05 rules the judge answers from the pixels of the package photo."""
 
 
 class StageError(ValueError):
@@ -101,7 +103,44 @@ def _official_evidence(context, extracted, judged, *, index=None):
         if identity not in seen:
             evidence.append(item)
             seen.add(identity)
+    evidence.extend(_judge_evidence_items(context, judged.get("evidence_items"), seen))
     return evidence
+
+
+def _judge_evidence_items(context, items, seen):
+    """Evidence the judge computed itself (e.g. a graphical mark's bbox).
+
+    The official contract only requires ``material_id``/``page_index``/``fact``
+    (plus optional ``bbox``), so a judge that measures the image directly can
+    carry its own evidence when the extractor emitted no fact for that pixel
+    region.
+    """
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise StageError("judge_contract_invalid", "evidence_items")
+    pages = {material["material_id"]: material["page_index"] for material in context["materials"]}
+    accepted = []
+    for number, item in enumerate(items):
+        path = f"evidence_items[{number}]"
+        if not isinstance(item, dict) or set(item) - {"material_id", "page_index", "fact", "bbox"}:
+            raise StageError("judge_contract_invalid", path)
+        material_id, page_index, fact = item.get("material_id"), item.get("page_index"), item.get("fact")
+        if not isinstance(material_id, str) or material_id not in pages:
+            raise StageError("judge_contract_invalid", f"{path}.material_id")
+        if page_index != pages[material_id]:
+            raise StageError("judge_contract_invalid", f"{path}.page_index")
+        if not isinstance(fact, str) or not fact.strip():
+            raise StageError("judge_contract_invalid", f"{path}.fact")
+        entry = {"material_id": material_id, "page_index": page_index, "fact": fact}
+        if item.get("bbox") is not None:
+            entry["bbox"] = item["bbox"]
+        identity = json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        if identity in seen:
+            continue
+        accepted.append(entry)
+        seen.add(identity)
+    return accepted
 
 
 def _nonblank(value):
@@ -243,8 +282,14 @@ class AuditPipeline:
             extracted = _adapter_result(stage, extract(deepcopy(context), read_material), unit_id)
             evidence_index = _check_b001_extract(context, extracted) if context["rule_id"] == "B001" else None
             stage = "judge"
+            judge_context = deepcopy(context)
+            if context["rule_id"] in GRAPHICS_RULES:
+                # F05 needs the image bytes: the judge gets the input root so it
+                # can open each material's relative_path. Other rules keep the
+                # exact context the extractor contract pins.
+                judge_context.setdefault("_material_root", str(input_path.absolute().parent))
             judged = _adapter_result(
-                stage, judge(deepcopy(context), deepcopy(extracted), deepcopy(artifact)), unit_id
+                stage, judge(judge_context, deepcopy(extracted), deepcopy(artifact)), unit_id
             )
             stage = "map_output"
             if evidence_index is None:

@@ -131,12 +131,20 @@
 
 ### R041 正反标称重量
 
-- 优先读类型化事实 `weight_front` / `weight_back`；没有时按
-  `metadata.material_context[material_id].face_id`（front / back）把证据原文里的
-  “标称重量：…”分到两面。
+- 优先读类型化事实 `weight_front` / `weight_back`（也接受 `front_weight` / `back_weight`）；
+  某一侧缺类型化事实时，才对该侧回退到证据原文。
+- 文本回退前先按 `；` / `;` **拆分拼接文本**：B 会把同一页的多个字段拼成一条
+  `evidence_text`（如 `产品名称：桌面灯；标称重量：742.5 g`），不拆开就只认到第一个字段。
+  拆分只在下一段本身形如「字段：值」时生效，否则视为上一字段值的一部分。
+- 按 `metadata.material_context[material_id].face_id`（front / back）把「标称重量：…」
+  分到两面；同侧同值时去重但保留该侧全部 `evidence_id`，同侧出现两个不同值 → ambiguous
+  `weight_conflict`。
 - 两面都换算成 g 且都 > 0，差值 ≤ 较大值的 1%（恰好 1% 通过）→ `dual_weight_valid`；
   超出 → `weight_tolerance_exceeded`；任一面不可读 → `weight_unreadable`；
   分不清哪一面 → `weight_unknown`。
+- 公开开发集 4 个单元（DEV-44/45/46/47）逐例回归：
+  `R041PublicCaseTests` 用真值 evidence 拼成带「；」的文本，断言依次为
+  pass / reject / pass / ambiguous（其中 DEV-46 差 7.5 g 恰为 750 g 的 1%）。
 
 ### R042 生产后 30 天
 
@@ -186,9 +194,11 @@
 
 ## 7. 测试与验证
 
-- `tests/test_team_a_f03_f07.py`：67 个用例，两种输入形态（类型化事实、证据原文）
-  都覆盖，另有版本隔离用例。
-- 全量测试：`py -3 -B -m unittest discover -s tests` → 228 tests OK。
+- `tests/test_team_a_f03_f07.py`：73 个用例，两种输入形态（类型化事实、证据原文）
+  都覆盖，另有版本隔离用例；`R041PublicCaseTests` 在设置 `O2_OFFICIAL_DIR` 时
+  用公开开发集真值逐例回归（4/4）。
+- 全量测试：`py -3 -B -m unittest discover -s tests` → 277 tests，只有
+  `tests/test_batch.py` 两例因本机沙箱无法捕获子进程输出而失败（CI 上通过）。
 - 端到端：用 `tools/` 之外的临时脚本把 R037 的合成单元跑过真实 `AuditPipeline`，
   输出经官方 `contracts.prediction_errors()` 校验，`errors=[]`（pass / reject /
   ambiguous 三种分支都验过）。

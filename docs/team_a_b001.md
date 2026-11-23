@@ -63,7 +63,8 @@ team_a.B001_THRESHOLDS_MM[version]                              # 3) 未配置�
 - “缺失”只在字段确实不存在时成立；`unreadable` 一律走 unknown，不能用申报型号或其它材料的同名字段补齐。
 - 通配符/系列简称：`* ＊ × ～ ~ ? ？ 系列` 任一出现即 `covered_model_wildcard`。
 - 第 5 项的冲突判定按材料分侧：包装侧编号集合与证明侧编号集合比较，**包装编号 ≠ 证明编号是 `certificate_number_mismatch`（reject），不是冲突**（对应公开集示例 19/20）。
-- 作废：`void_mark=true` 所在材料视为作废标签，其上的编号和证明文件不参与“有效证据”；作废材料不能单独满足要求（`valid_label_missing`）。
+- 作废：`void_mark=true` 且带 `object_id` 时按**对象级**作废——只排除被标作废的那张标签，同页的有效标签继续参与判定；只有 B 退回旧格式（`void_mark` 事实没有 `object_id`）时才退化为材料级（整页作废）。作废对象不能单独满足要求（`valid_label_missing`）。
+- 第 1 项内部也遵守「已确证不满足优先」：型号 `unreadable` 与编号格式非法同时出现时返回 `reject` + `material_number_invalid`，不被型号的未知降级为 `ambiguous`。
 
 ## 4. 证据（evidence_refs）
 
@@ -102,10 +103,21 @@ team_a.B001_THRESHOLDS_MM[version]                              # 3) 未配置�
 | --- | --- |
 | 同一 `label` 上同时读到 `model` 与 `material_number` | 第 1 项通过，第 2 项 `same_label=true` |
 | 型号在 A 标签、编号在 B 标签 | 第 2 项 reject `fields_on_separate_labels` |
-| 标签被 `void_mark=true` 作废 | 该标签的事实只进 `voided`，不能单独满足要求（`valid_label_missing`） |
+| 标签被 `void_mark=true` 作废（事实带 `object_id`） | 只排除该标签对象；同页有效标签照常参与，仍可通过判定 |
+| 标签与作废标签同页（旧格式，`void_mark` 无 `object_id`） | 退化为整页作废，属已知近似 |
 | 载体 `to_object.kind=tag` 且 `tag_attached_to_package=observed` | 附签可用性按尺寸阈值判 |
 | `tag_attached_to_package=unknown` 或无该关系 | 第 2 项 ambiguous `tag_connection_unknown` |
 | `tag_attached_to_package=absent` | 第 2 项 reject `tag_connection_not_visible` |
+
+## 5.2 取信顺序（同对象旧事实 vs 新关系记录）
+
+B 在过渡期会同时发扁平事实（`same_label` / `carrier` / `tag_link_visible`）和 v1.1 关系（`label_on_carrier` / `tag_attached_to_package`），两者可能互相矛盾；A 固定按三级取信，`relation(name)` 实现：
+
+1. **同一 `object_id` 上的事实**优先于全单元事实（标签自己的 `carrier` 只描述这张标签）。
+2. **B 发的事实**优先于 `objects[]` + `relations[]` 的端点推断（`_b001_state_relations` 只做兜底）。
+3. 两者都没有 → `unknown`（第 2 项判 `tag_connection_unknown` / `same_label_unknown`，不猜 `false`）。
+
+即：B 的事实 > B 的关系 > 对象端点推断 > unknown。回归用例见 `ObjectLayerTests.test_b_side_carrier_fact_wins_over_the_label_endpoint` 与 `test_package_label_without_a_carrier_fact_ignores_the_threshold`。
 
 兼容：B 若只发扁平 `facts[]`（无 `object_id`、无 `objects[]`），A 自动回落到旧的全局收集路径，旧测试与旧产物不回归。
 
@@ -149,7 +161,7 @@ py -3 -B -m unittest discover -s tests -p 'test_team_a*.py' -v
 
 ## 9. 边界与已知近似
 
-- `void_mark` 是页级判定：同页既有作废标签又有有效标签时会一起作废，需要 B 按标签对象发事实才能精确。
+- `void_mark` 带 `object_id` 时按对象作废（v1.1，同页有效标签不受影响）；只有旧格式事实没有 `object_id` 时才退化为页级，这是为兼容旧 B 输出保留的近似。
 - 证明侧若同一份文件多页分别给出不同有效期，按第 5 项判冲突；这是规则字面口径，若实际材料是「续期」需要老师澄清。
 - `review_date` 缺失时第 4 项判 unknown（`review_date_unknown`），不按当天日期替代。
 

@@ -1,0 +1,206 @@
+{
+  "template_only": false,
+  "rule_id": "R055",
+  "rule_version": "3.0",
+  "source_quotes": [
+    {
+      "quote": "仅当 category 为“桌面灯”且 power_mode 为“可充电”时，包装须包含“充电前阅读说明”。其他明确类别或供电方式不适用（label=pass，applicability=not_applicable）。",
+      "source": "01_规则包/进阶规则60条.jsonl",
+      "locator": "rule_text"
+    }
+  ],
+  "sop": {
+    "applicability": {
+      "material_roles": [
+        "product_photos",
+        "package_photos",
+        "tag_photos",
+        "declared_metadata"
+      ],
+      "metadata_fields": [
+        "power_mode"
+      ],
+      "conditions": [],
+      "unknown_handling": "规则点名的适用条件无法确认时判 ambiguous 并列出缺失条件；不由图像反推申报值。"
+    },
+    "facts_to_check": [
+      {
+        "fact": "charging_notice",
+        "reading": "该规则读取的抽取器事实键：charging_notice。"
+      },
+      {
+        "fact": "charging_notice_text",
+        "reading": "该规则读取的抽取器事实键：charging_notice_text。"
+      },
+      {
+        "fact": "power_mode",
+        "reading": "该规则读取的抽取器事实键：power_mode。"
+      },
+      {
+        "fact": "power_supply",
+        "reading": "该规则读取的抽取器事实键：power_supply。"
+      },
+      {
+        "fact": "power_type",
+        "reading": "该规则读取的抽取器事实键：power_type。"
+      },
+      {
+        "fact": "product_category",
+        "reading": "该规则读取的抽取器事实键：product_category。"
+      },
+      {
+        "fact": "text_block",
+        "reading": "该规则读取的抽取器事实键：text_block。"
+      }
+    ],
+    "evidence_requirements": [
+      {
+        "material_role": "product_photos",
+        "requirement": "商品/实物图：用于拍摄面、图示位置与尺寸比例。"
+      },
+      {
+        "material_role": "package_photos",
+        "requirement": "包装实拍图：字段、标志与载体关系的第一手证据。"
+      },
+      {
+        "material_role": "tag_photos",
+        "requirement": "附签照片：附签字段与“附签—包装”连接关系。"
+      },
+      {
+        "material_role": "declared_metadata",
+        "requirement": "申报字段：只读任务元数据，不从图像反推。"
+      },
+      {
+        "material_role": "evidence_bbox",
+        "requirement": "每条结论都必须能定位到 material_id + page_index + bbox；不可读字段保留遮挡行 bbox。",
+        "reason_codes": [
+          "applicability_unknown",
+          "charging_notice_missing",
+          "charging_notice_present",
+          "charging_notice_unreadable"
+        ]
+      }
+    ],
+    "normalization": [
+      "文本按 NFKC 归一化并去除首尾空白后再比较（规则总则）。",
+      "型号比较忽略拉丁字母大小写、半角空格与半角连字符；O 与 0、I 与 1 不等价（规则总则）。",
+      "材料编号只做 NFKC 与首尾去空白，前缀 QLAB- 必须大写，后接恰好 6 位十进制数字（规则总则）。",
+      "日期统一写成 YYYY-MM-DD，不接受缺失年月日的补全，也不接受非法公历日期（规则总则）。",
+      "数量、重量、容量、长度按声明单位比较；只允许规则明示的换算（1 L = 1000 mL、1 kg = 1000 g、1 cm = 10 mm）。",
+      "适用性只读申报字段；不从图像内容反推市场、类别、供电方式等申报值（规则总则）。"
+    ],
+    "decision_order": [
+      "适用性：读申报字段与材料角色，条件不成立 → pass + not_applicable；无法确认 → ambiguous。",
+      "证据可读性：材料缺失 → ambiguous（未提交）或 reject（提交了但关键字段缺失），按规则原文区分。",
+      "确证不满足：先判规则原文列出的明确违规项，命中即 reject。",
+      "不可确认：读不清、多份冲突、状态未知 → ambiguous。",
+      "全部满足：pass。"
+    ],
+    "label_conditions": {
+      "pass": [
+        {
+          "reason_code": "charging_notice_present",
+          "condition": "该检查项满足。",
+          "verdicts": [
+            "pass"
+          ]
+        }
+      ],
+      "reject": [
+        {
+          "reason_code": "charging_notice_missing",
+          "condition": "完整清晰的检查范围内确认该字段缺失。",
+          "verdicts": [
+            "reject"
+          ]
+        }
+      ],
+      "ambiguous": [
+        {
+          "reason_code": "applicability_unknown",
+          "condition": "市场/类别/供电方式无法确认，按适用性未知处理。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "charging_notice_unreadable",
+          "condition": "相关字段在图像上不可读，按证据不足处理。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        }
+      ]
+    },
+    "clarifications": [
+      "适用性只表示规则是否约束当前商品；字段不可确认仍是 applicable，只是结论可能为 ambiguous。",
+      "“不可读”与“缺失”不同：不可读判 ambiguous，完整清晰范围内的缺失才判 reject。"
+    ]
+  },
+  "build_policy": {
+    "atomic_capabilities": [
+      "抽取器的字段事实（facts）与行证据（evidence）：B 侧统一产出，A 只消费。",
+      "字段三态归一化（observed / absent / unreadable + conflict）：所有规则共用，不各自实现。",
+      "型号归一化与编号格式校验：共用总则口径，规则只选择是否启用。",
+      "证据定位：每条结论都能回到 material_id + page_index + bbox。"
+    ],
+    "reuse_decisions": [
+      "同一族内共用判定骨架与 reason_code 词表，不为单条规则复制阈值。",
+      "B001 的 3.0 / 3.1 共用判定流程，只把包装尺寸阈值参数化，不复制判定代码。",
+      "图形类（F05）共用 team_a_graphics 的连通域与形状分类，不为单条规则另写检测。",
+      "R055（F10）复用族内判定骨架：适用条件与边界情形。"
+    ],
+    "data_requirements": [
+      "公开开发集：每条规则至少 4 个带真值的单元（有公开真值的规则直接复用）。",
+      "合成 fixture：覆盖缺失、不可读、冲突、边界值四类状态，进入单元测试而不是公开集。",
+      "真值不进入运行时：判定只读输入与产物，评估只在隔离进程里比对。",
+      "R055 的合成 fixture 覆盖：缺失 / 不可读 / 冲突 / 边界值。"
+    ],
+    "labeling_plan": {
+      "owner": "C 侧标注流程，A 提供判定口径与 reason_code 对照。",
+      "tasks": "每条规则 3~4 个单元，覆盖 pass / reject / ambiguous 与至少一个边界值。",
+      "consistency": "标注 label 与 infer 输出同源：同一输入同一产物必须给出同一 label。"
+    },
+    "model_and_tool_config": {
+      "extractor": "src.evidence.ocr_full:extract（OCR + 规则引擎，仅产事实不产结论）。",
+      "judge": "team_a:judge（只消费 facts/evidence/metadata）。",
+      "graphics": "team_a_graphics（纯 Pillow，无外部模型；缺失时降级为证据不足）。",
+      "llm": "判定链路不使用大模型；文字理解只依赖确定性规则与词表。"
+    },
+    "evaluation_plugins": [
+      "quality：逐条 label/applicability/reason_code 与真值比对。",
+      "evidence_basis：结论必须有可回查证据，证据不足不得写成 pass/reject。",
+      "iteration_gate：只允许在保护集不回归的前提下晋级新产物。"
+    ],
+    "quality_gates": {
+      "unit_tests": "该规则的全部单测通过，且全量 discover 无新增失败。",
+      "public_set": "该规则无公开真值时，以合成 fixture 与族内回归为准。",
+      "regression": "A 侧八组单测全部通过，B001 合约检查 6/6。",
+      "evidence": "applicable + completed 的结论必须带非空 evidence，且 bbox 合法。"
+    },
+    "resource_budget": {
+      "latency_ms_per_unit": "单单元判定 < 200 ms（图形规则含读图 < 800 ms）。",
+      "dependencies": "仅 jsonschema / Pillow / requests，不引入 numpy、scipy 或在线模型。",
+      "cost_units": "判定阶段不调用付费接口，cost_units 记为 null。"
+    },
+    "promotion_conditions": [
+      "该规则单测 + 公开集（如有）+ 全量回归同时通过。",
+      "新产物 artifact_version 由 policy 文件 SHA-256 派生，可与旧产物区分。",
+      "reviewer 双人确认后合并进 main，再进入正式产物构建。",
+      "R055 进入正式产物前，SOP 与 handler 的 reason_code 必须双向一致。"
+    ],
+    "rollback_conditions": [
+      "公开集或保护集出现回归：回滚到上一 artifact_version。",
+      "判定规则改动导致 reason_code 词表变化：先同步 SOP 再回滚产物。",
+      "抽取器字段口径变化（如新增/改名事实键）：SOP 的 facts_to_check 未更新即回滚。"
+    ]
+  },
+  "artifact": {
+    "version": "3.0",
+    "source_hash": "c3d8a48b2137ba236ef9d059f0fbb2a52f831e4de50cf873adc57b5016895445",
+    "dependencies": [
+      "team_a.py:_judge_r055",
+      "config/team.json"
+    ]
+  }
+}
