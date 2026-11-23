@@ -25,12 +25,7 @@ class B001ContractTests(unittest.TestCase):
             for case in json.loads((FIXTURES / "states.json").read_text(encoding="utf-8"))
             if case["context"]["rule_id"] == "B001"
         ]
-        official_dir = os.environ.get("O2_OFFICIAL_DIR")
-        cls.protocol = (
-            Protocol(Path(official_dir).expanduser().resolve())
-            if official_dir
-            else SimpleNamespace(prediction_errors=lambda *args: [])
-        )
+        cls.protocol = Protocol(os.environ.get("O2_OFFICIAL_DIR"))
 
     def setUp(self):
         self.pipeline = AuditPipeline(self.protocol, PROJECT)

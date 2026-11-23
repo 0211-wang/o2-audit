@@ -124,7 +124,12 @@ def _annotate(args, protocol):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--official-dir", type=Path, default=os.environ.get("O2_OFFICIAL_DIR"))
+    parser.add_argument(
+        "--official-dir",
+        type=Path,
+        default=os.environ.get("O2_OFFICIAL_DIR") or None,
+        help="Optional extracted official package root; defaults to the bundled 1.3.1 protocol",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     build_command = commands.add_parser("build", help="Build versioned rule/config artifacts")
     for name in ("rules", "config", "out"):
@@ -165,8 +170,6 @@ def main():
     status.add_argument("--batch-id", required=True)
     status.add_argument("--status", choices=("pending", "running", "completed", "error"))
     args = parser.parse_args()
-    if args.official_dir is None:
-        parser.error("Set O2_OFFICIAL_DIR or pass --official-dir before the subcommand")
 
     try:
         protocol = Protocol(args.official_dir)

@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 
 
+from src.protocol import resolve_official_dir
+
 PROJECT = Path(__file__).resolve().parents[1]
 FIXTURES = PROJECT / "tests" / "fixtures" / "contracts" / "r014"
 BBOX = [0.1, 0.2, 0.7, 0.4]
@@ -27,10 +29,7 @@ def read_jsonl(path):
 class AnnotationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        official_dir = os.environ.get("O2_OFFICIAL_DIR")
-        if not official_dir:
-            raise RuntimeError("Set O2_OFFICIAL_DIR to the extracted official package")
-        cls.official_dir = Path(official_dir).expanduser().resolve()
+        cls.official_dir = resolve_official_dir(os.environ.get("O2_OFFICIAL_DIR"))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

@@ -1,4 +1,6 @@
-"""Load the published validators from a local copy of the official materials."""
+"""Load the published protocol 1.3.1 validators (bundled by default, overridable via official_dir)."""
+
+from __future__ import annotations
 
 import json
 from functools import cached_property
@@ -8,13 +10,23 @@ from runpy import run_path
 from jsonschema import Draft202012Validator
 
 
+DEFAULT_OFFICIAL_DIR = Path(__file__).resolve().parent / "official_protocol"
+
+
+def resolve_official_dir(official_dir: Path | str | None = None) -> Path:
+    if official_dir is None or (isinstance(official_dir, str) and not official_dir.strip()):
+        return DEFAULT_OFFICIAL_DIR
+    return Path(official_dir).expanduser().resolve()
+
+
 class Protocol:
-    def __init__(self, official_dir: Path):
-        protocol_dir = official_dir / "02_协议与评分"
+    def __init__(self, official_dir: Path | str | None = None):
+        self.official_dir = resolve_official_dir(official_dir)
+        protocol_dir = self.official_dir / "02_协议与评分"
         self._protocol_dir = protocol_dir
-        tools_dir = protocol_dir / "校验工具"
-        self._contracts = run_path(str(tools_dir / "contracts.py"))
-        hashing = run_path(str(tools_dir / "artifact_hash.py"))
+        self.tools_dir = (protocol_dir / "校验工具").resolve()
+        self._contracts = run_path(str(self.tools_dir / "contracts.py"))
+        hashing = run_path(str(self.tools_dir / "artifact_hash.py"))
         self.read_rows = self._contracts["read_rows"]
         self.strict_loads = self._contracts["strict_loads"]
         self.safe_relative = self._contracts["safe_relative"]

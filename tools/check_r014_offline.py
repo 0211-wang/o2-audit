@@ -26,16 +26,17 @@ def main():
     patterns = [
         "test_offline.py", "test_r014_contract.py", "test_b001_contract.py",
         "test_evaluation.py", "test_output_mapping.py", "test_ocr_fields.py",
+        "test_annotate_extractor.py", "test_evidence_plugin.py",
+        "test_standalone_protocol.py", "test_pipeline.py",
+        "test_annotation.py", "test_iteration.py", "test_batch.py",
     ]
     if has_judge:
         tests = PROJECT / "tests"
         if not (tests / "test_r014_team_chain.py").is_file() or not any(tests.glob("test_team_a*.py")):
             parser.exit(1, "R014 judge or team chain tests are missing.\n")
         patterns.extend(["test_team_a*.py", "test_r014_team_chain.py", "test_b001_full_chain.py"])
-    if os.environ.get("O2_OFFICIAL_DIR"):
-        patterns.extend(["test_pipeline.py", "test_annotation.py", "test_iteration.py", "test_batch.py"])
-    else:
-        print("Official protocol checks need O2_OFFICIAL_DIR.", flush=True)
+    if not os.environ.get("O2_OFFICIAL_DIR"):
+        print("Using bundled protocol 1.3.1 (set O2_OFFICIAL_DIR for public dev-set vectors).", flush=True)
 
     commands = [
         ["-m", "unittest", "discover", "-s", "tests", "-p", name, "-v"]
