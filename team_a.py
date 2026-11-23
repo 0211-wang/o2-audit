@@ -5,7 +5,7 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Implemented rules: B001 (3.0 / 3.1), R001–R018 and R037–R042 (3.0). Every other
+Implemented rules: B001 (3.0 / 3.1), R001–R018, R037–R048 (3.0). Every other
 rule returns a *legal* ``execution_status=error`` result instead of a guessed
 verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
@@ -29,6 +29,12 @@ R001–R012 (F01 证据完整性与 F02 商品身份) 依赖“这次到底拍�
 材料内。公开集对完全不可读的字段行只保留一个裸 ``{MASK}``（连“字段：”都丢掉），
 所以 ``_split_field_segments`` 把裸掩码当作独立片段，``_field`` 在目标字段标签
 缺失而存在裸掩码时判为不可读而不是缺失。
+
+R043–R048 (F08 证明文件结构与时效) 只对 ``certificate_pages`` 材料取值：新增的
+``_certificate_field`` 先按材料（= 源页）分别读取，再在材料之间合并，避免把包装
+标签上的“材料编号”误当证明文件编号，也避免把证明页的编号与包装编号判成冲突。
+R043 只在最小 ``page_index``（首页）上找编号；R048 只有在任务给出
+``withdrawal_date`` 时才适用，并先核对“撤回日不早于签发日”，再比较审核基准日。
 """
 
 from __future__ import annotations
@@ -2752,6 +2758,578 @@ def _judge_r012(context, view, evidence_index, artifact):
     )
 
 
+# --------------------------------------------------------------------------
+# F08 证明文件结构与时效（R043–R048）
+# --------------------------------------------------------------------------
+
+_CERTIFICATE_NUMBER_LABELS = (
+    "材料编号", "材料号", "编号", "Material No", "Material No.", "Material",
+)
+_ISSUE_DATE_LABELS = ("签发日", "签发日期", "发证日期", "出证日期", "签发")
+_DOCUMENT_VERSION_LABELS = (
+    "版本", "文件版本", "证明文件版本", "版本号", "文档版本",
+)
+_VOID_TEXT = re.compile(r"作废|VOID|CANCELLED|撤销", re.IGNORECASE)
+
+
+def _certificate_materials(context):
+    """Submitted proof-document materials, lowest source page first."""
+    found = []
+    for item in context.get("materials") or []:
+        role = item.get("role") or item.get("material_role")
+        if role in _CERTIFICATE_ROLES and item.get("material_id"):
+            found.append(item)
+    found.sort(key=lambda item: (
+        item.get("page_index") if isinstance(item.get("page_index"), int) else 10 ** 6,
+        str(item.get("material_id")),
+    ))
+    return found
+
+
+def _material_field(view, evidence_index, material_id, keys, labels):
+    """Read one field inside one material; text hits keep their evidence id."""
+    values = []
+    refs = set()
+    unreadable = False
+    bare_mask = None
+    for key in keys:
+        for fact in view["facts"].get(key) or []:
+            owners = _fact_material_ids(fact, evidence_index)
+            if owners and material_id not in owners:
+                continue
+            refs.update(_evidence_refs([fact], evidence_index))
+            status = fact.get("status")
+            if status == FACT_OBSERVED:
+                value = normalize_text(fact.get("value"))
+                if value:
+                    values.append(value)
+            elif status == FACT_UNREADABLE:
+                unreadable = True
+    for text, evidence_id, owner in _text_lines(evidence_index):
+        if owner != material_id:
+            continue
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            if bare_mask is None and _is_unreadable(text):
+                bare_mask = evidence_id
+            continue
+        if normalize_text(match.group("label")) not in labels:
+            continue
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable = True
+            refs.add(evidence_id)
+            continue
+        values.append(normalize_text(value))
+        refs.add(evidence_id)
+
+    if not values and not unreadable and bare_mask is not None:
+        # A bare mask stands for one whole unreadable field line: treat it as
+        # this field when the label never shows up.
+        unreadable = True
+        refs.add(bare_mask)
+
+    unique = sorted(set(values))
+    if unique:
+        status = FACT_OBSERVED
+    elif unreadable:
+        status = FACT_UNREADABLE
+    else:
+        status = FACT_ABSENT
+    return {
+        "status": status,
+        "value": unique[0] if len(unique) == 1 else None,
+        "values": unique,
+        "refs": sorted(refs),
+        "unreadable": unreadable,
+    }
+
+
+def _combine_fields(fields, *, multiple_ok=False):
+    """Merge per-material reads; several distinct values are a conflict unless
+    the rule explicitly allows a list (覆盖型号)."""
+    values = []
+    refs = set()
+    unreadable = False
+    for field in fields:
+        values.extend(field["values"])
+        refs.update(field["refs"])
+        unreadable = unreadable or field["unreadable"]
+    unique = sorted(set(values))
+    if len(unique) > 1 and not multiple_ok:
+        status = "conflict"
+    elif unique:
+        status = FACT_OBSERVED
+    elif unreadable:
+        status = FACT_UNREADABLE
+    else:
+        status = FACT_ABSENT
+    return {
+        "status": status,
+        "value": unique[0] if len(unique) == 1 else None,
+        "values": unique,
+        "refs": sorted(refs),
+        "unreadable": unreadable,
+    }
+
+
+def _certificate_field(context, view, evidence_index, keys, labels, *, multiple_ok=False):
+    """Aggregate one proof-document field across every submitted certificate page."""
+    materials = _certificate_materials(context)
+    by_material = {
+        item["material_id"]: _material_field(view, evidence_index, item["material_id"], keys, labels)
+        for item in materials
+    }
+    combined = _combine_fields(list(by_material.values()), multiple_ok=multiple_ok)
+    combined["by_material"] = by_material
+    combined["materials"] = [item["material_id"] for item in materials]
+    return combined
+
+
+def _certificate_not_submitted(what):
+    return _decision(
+        "ambiguous", "applicable", "certificate_not_submitted",
+        "任务没有提交证明文件，无法核验{}，按证据不足处理。".format(what), [],
+    )
+
+
+def _first_certificate_page(materials):
+    pages = [
+        item.get("page_index") for item in materials
+        if isinstance(item.get("page_index"), int)
+    ]
+    return min(pages) if pages else None
+
+
+def _judge_r043(context, view, evidence_index, artifact):
+    """R043：证明文件首页须有非空“材料编号”字段。"""
+    materials = _certificate_materials(context)
+    if not materials:
+        return _certificate_not_submitted("首页材料编号")
+
+    field = _certificate_field(
+        context, view, evidence_index,
+        ("certificate_no", "material_number"), _CERTIFICATE_NUMBER_LABELS,
+    )
+    if field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "certificate_number_conflict",
+            "多份证明文件给出不同的材料编号（{}），无法确定哪一份有效。".format(
+                "、".join(field["values"])
+            ),
+            field["refs"],
+        )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "certificate_number_unreadable",
+            "证明文件材料编号区域不可读，不能确认首页是否存在该字段。", field["refs"],
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "certificate_number_missing",
+            "完整清晰的检查范围内，证明文件首页没有“材料编号”字段。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "certificate_number_unknown",
+            "证明文件材料编号的抽取状态未知，无法确认首页编号。", field["refs"],
+        )
+
+    first_page = _first_certificate_page(materials)
+    first_values = field["values"]
+    if first_page is not None:
+        first_values = sorted({
+            value
+            for item in materials
+            if item.get("page_index") == first_page
+            for value in field["by_material"][item["material_id"]]["values"]
+        })
+    if not first_values:
+        return _decision(
+            "reject", "applicable", "certificate_number_not_on_first_page",
+            "材料编号只出现在证明文件第 {} 页之后，首页没有该字段。".format(first_page or 1),
+            field["refs"],
+        )
+    return _decision(
+        "pass", "applicable", "certificate_number_valid",
+        "证明文件首页有非空材料编号“{}”。".format(first_values[0]), field["refs"],
+    )
+
+
+def _judge_r044(context, view, evidence_index, artifact):
+    """R044：有效期合法且有序，审核基准日落在闭区间内。"""
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("证明文件有效期")
+
+    valid_from = _certificate_field(
+        context, view, evidence_index,
+        ("valid_from", "valid_start", "effective_from"), ("有效起始日", "起始日"),
+    )
+    valid_to = _certificate_field(
+        context, view, evidence_index,
+        ("valid_to", "valid_end", "effective_to", "deadline_date"),
+        ("有效截止日", "截止日"),
+    )
+    refs = valid_from["refs"] + valid_to["refs"]
+
+    if valid_from["status"] == "conflict" or valid_to["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "validity_conflict",
+            "证明文件给出多组不同的有效期，无法确定以哪一组为准。", refs,
+        )
+    if valid_from["status"] == FACT_UNREADABLE or valid_to["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "validity_unreadable",
+            "证明文件的有效期日期因图像质量无法读清，按证据不足处理。", refs,
+        )
+    missing = [
+        name for name, field in (("有效起始日", valid_from), ("有效截止日", valid_to))
+        if field["status"] != FACT_OBSERVED
+    ]
+    if missing:
+        return _decision(
+            "reject", "applicable", "validity_field_missing",
+            "证明文件缺少 {} 字段。".format("、".join(missing)), refs,
+        )
+
+    start_ok, start = parse_calendar_date(valid_from["values"][0])
+    end_ok, end = parse_calendar_date(valid_to["values"][0])
+    if not start_ok or not end_ok or start is None or end is None:
+        bad = valid_from["values"][0] if (not start_ok or start is None) else valid_to["values"][0]
+        if start_ok and end_ok:
+            return _decision(
+                "reject", "applicable", "validity_invalid_date",
+                "有效期日期 {} 不是合法公历日期。".format(bad), refs,
+            )
+        return _decision(
+            "reject", "applicable", "validity_invalid_format",
+            "有效期日期 {} 不是 YYYY-MM-DD 形式。".format(bad), refs,
+        )
+    if start > end:
+        return _decision(
+            "reject", "applicable", "validity_order_invalid",
+            "有效起始日 {} 晚于有效截止日 {}。".format(start.isoformat(), end.isoformat()),
+            refs,
+        )
+
+    review_ok, review = parse_calendar_date(context.get("review_date"))
+    if not review_ok or review is None:
+        return _decision(
+            "ambiguous", "applicable", "review_date_unknown",
+            "任务没有给出可判读的审核基准日期，无法判断有效期是否覆盖。", refs,
+        )
+    if review < start or review > end:
+        return _decision(
+            "reject", "applicable", "validity_not_in_period",
+            "审核基准日 {} 不在有效期 {} 至 {} 内（闭区间）。".format(
+                review.isoformat(), start.isoformat(), end.isoformat()
+            ),
+            refs,
+        )
+    return _decision(
+        "pass", "applicable", "validity_valid",
+        "有效期 {} 至 {} 合法有序，包含审核基准日 {}（含端点）。".format(
+            start.isoformat(), end.isoformat(), review.isoformat()
+        ),
+        refs,
+    )
+
+
+def _covered_model_tokens(values):
+    tokens = []
+    for value in values:
+        for part in re.split(r"[、,，;；/\s]+", value):
+            part = part.strip()
+            if part:
+                tokens.append(part)
+    return tokens
+
+
+def _judge_r045(context, view, evidence_index, artifact):
+    """R045：覆盖型号须逐项列出完整型号并包含 declared_model。"""
+    declared = normalize_text(_metadata(context, "declared_model", "model"))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_model_unknown",
+            "申报信息没有给出 declared_model，无法核对覆盖型号。", [],
+        )
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("覆盖型号")
+
+    field = _certificate_field(
+        context, view, evidence_index,
+        ("covered_models", "covered_model"), ("覆盖型号",), multiple_ok=True,
+    )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "covered_model_unreadable",
+            "证明文件覆盖型号区域不可读，无法确认是否覆盖申报型号。", field["refs"],
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "covered_model_missing",
+            "完整清晰的检查范围内，证明文件没有“覆盖型号”字段。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "covered_model_unknown",
+            "覆盖型号的抽取状态未知，无法确认是否覆盖申报型号。", field["refs"],
+        )
+
+    models = _covered_model_tokens(field["values"])
+    if not models:
+        return _decision(
+            "reject", "applicable", "covered_model_missing",
+            "证明文件的“覆盖型号”字段为空。", field["refs"],
+        )
+    wildcards = [model for model in models if _is_wildcard_model(model) or "全部" in model]
+    if wildcards:
+        return _decision(
+            "reject", "applicable", "covered_model_wildcard",
+            "覆盖型号 {} 使用了通配符、系列名或“全部型号”写法，不满足逐项列出的要求。".format(
+                "、".join(wildcards)
+            ),
+            field["refs"],
+        )
+    if not any(model_key(model) == model_key(declared) for model in models):
+        return _decision(
+            "reject", "applicable", "covered_model_not_covered",
+            "证明文件覆盖型号（{}）不含申报型号 {}。".format("、".join(models), declared),
+            field["refs"],
+        )
+    return _decision(
+        "pass", "applicable", "covered_models_valid",
+        "证明文件逐项列出覆盖型号（{}），包含申报型号 {}。".format(
+            "、".join(models), declared
+        ),
+        field["refs"],
+    )
+
+
+def _judge_r046(context, view, evidence_index, artifact):
+    """R046：清晰作废标记优先判 reject；模糊不可确认判 ambiguous。"""
+    materials = _certificate_materials(context)
+    if not materials:
+        return _certificate_not_submitted("作废状态")
+
+    wanted = {item["material_id"] for item in materials}
+    refs = []
+    voided = None
+    unreadable = False
+    for fact in view["facts"].get("void_mark") or []:
+        owners = _fact_material_ids(fact, evidence_index)
+        if owners and not (owners & wanted):
+            continue
+        refs.extend(_evidence_refs([fact], evidence_index))
+        status = fact.get("status")
+        if status == FACT_OBSERVED:
+            if as_bool(fact.get("value")) is True:
+                voided = True
+            elif voided is None:
+                voided = False
+        elif status == FACT_UNREADABLE:
+            unreadable = True
+    if voided is None:
+        seen_text = False
+        for text, evidence_id, owner in _text_lines(evidence_index):
+            if owner not in wanted:
+                continue
+            seen_text = True
+            if _VOID_TEXT.search(text):
+                voided = True
+                refs.append(evidence_id)
+                break
+        if voided is None and seen_text:
+            # The page was read and clearly carries no 作废 marker.
+            voided = False
+
+    if voided is True:
+        return _decision(
+            "reject", "applicable", "certificate_voided",
+            "证明文件出现清晰的“作废”标记，不论有效期是否覆盖审核日均不符合。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "void_mark_unreadable",
+            "证明文件的作废标记不可读，无法确认其状态，按证据不足处理。", refs,
+        )
+    if voided is False:
+        return _decision(
+            "pass", "applicable", "certificate_active",
+            "证明文件未出现作废标记，处于有效状态。", refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "void_mark_unknown",
+        "没有可判读的作废状态信息，无法确认证明文件是否作废。", refs,
+    )
+
+
+def _judge_r047(context, view, evidence_index, artifact):
+    """R047：证明文件版本须与 required_document_version 完全一致。"""
+    required = normalize_text(_metadata(
+        context, "required_document_version", "required_version", "document_version",
+    ))
+    if not required:
+        return _decision(
+            "ambiguous", "applicable", "required_document_version_unknown",
+            "任务没有给出 required_document_version，无法核对文件版本。", [],
+        )
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("文件版本")
+
+    field = _certificate_field(
+        context, view, evidence_index,
+        ("document_version", "version"), _DOCUMENT_VERSION_LABELS,
+    )
+    if field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "document_version_conflict",
+            "证明文件给出多个不同版本（{}），无法确定以哪一份为准。".format(
+                "、".join(field["values"])
+            ),
+            field["refs"],
+        )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "document_version_unreadable",
+            "证明文件的版本字段不可读，无法与申报版本比对。", field["refs"],
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "document_version_missing",
+            "完整清晰的检查范围内，证明文件没有“版本”字段。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "document_version_unknown",
+            "证明文件版本的抽取状态未知，无法与申报版本比对。", field["refs"],
+        )
+
+    if field["value"] == required:
+        return _decision(
+            "pass", "applicable", "document_version_matches",
+            "证明文件版本“{}”与 required_document_version 完全一致。".format(
+                field["value"]
+            ),
+            field["refs"],
+        )
+    return _decision(
+        "reject", "applicable", "document_version_mismatch",
+        "证明文件版本“{}”与申报要求的“{}”不一致；版本高低不自动代表可替代。".format(
+            field["value"], required
+        ),
+        field["refs"],
+    )
+
+
+def _judge_r048(context, view, evidence_index, artifact):
+    """R048：撤回日之前按有效期判断；当天及之后 reject；撤回早于签发 ambiguous。"""
+    withdrawal_text = normalize_text(_metadata(
+        context, "withdrawal_date", "withdraw_date", "revocation_date",
+    ))
+    if not withdrawal_text:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "任务没有提供撤回日期的证明文件，本规则不施加约束。", [],
+        )
+    withdrawal_ok, withdrawal = parse_calendar_date(withdrawal_text)
+    if not withdrawal_ok or withdrawal is None:
+        return _decision(
+            "ambiguous", "applicable", "withdrawal_date_invalid",
+            "撤回日期“{}”不是合法公历日期，无法判断边界。".format(withdrawal_text), [],
+        )
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("撤回日期与签发日的关系")
+
+    issue = _certificate_field(
+        context, view, evidence_index,
+        ("issue_date", "issued_date", "sign_date"), _ISSUE_DATE_LABELS,
+    )
+    if issue["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "issue_date_unreadable",
+            "证明文件签发日不可读，无法判断撤回日是否早于签发日。", issue["refs"],
+        )
+    if issue["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "issue_date_unknown",
+            "没有可判读的证明文件签发日，无法判断撤回日是否早于签发日。", issue["refs"],
+        )
+    issued_ok, issued = parse_calendar_date(issue["value"])
+    if not issued_ok or issued is None:
+        return _decision(
+            "ambiguous", "applicable", "issue_date_invalid",
+            "证明文件签发日“{}”不是合法公历日期。".format(issue["value"]), issue["refs"],
+        )
+    if withdrawal < issued:
+        return _decision(
+            "ambiguous", "applicable", "withdrawal_before_issue",
+            "撤回日 {} 早于签发日 {}，规则定义的时间关系自相矛盾。".format(
+                withdrawal.isoformat(), issued.isoformat()
+            ),
+            issue["refs"],
+        )
+
+    review_ok, review = parse_calendar_date(context.get("review_date"))
+    if not review_ok or review is None:
+        return _decision(
+            "ambiguous", "applicable", "review_date_unknown",
+            "任务没有给出可判读的审核基准日期，无法判断是否已到撤回日。",
+            issue["refs"],
+        )
+    if review >= withdrawal:
+        return _decision(
+            "reject", "applicable", "after_withdrawal",
+            "审核基准日 {} 不早于撤回日 {}，证明文件当天及之后不再有效。".format(
+                review.isoformat(), withdrawal.isoformat()
+            ),
+            issue["refs"],
+        )
+
+    valid_from = _certificate_field(
+        context, view, evidence_index,
+        ("valid_from", "valid_start", "effective_from"), ("有效起始日", "起始日"),
+    )
+    valid_to = _certificate_field(
+        context, view, evidence_index,
+        ("valid_to", "valid_end", "effective_to", "deadline_date"),
+        ("有效截止日", "截止日"),
+    )
+    refs = issue["refs"] + valid_from["refs"] + valid_to["refs"]
+    if valid_from["status"] == FACT_UNREADABLE or valid_to["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "validity_unreadable",
+            "撤回日之前仍需核对有效期，但有效期日期不可读，按证据不足处理。", refs,
+        )
+    if valid_from["status"] != FACT_OBSERVED or valid_to["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "validity_missing",
+            "撤回日之前仍需核对有效期，但证明文件缺少有效起始日或有效截止日。", refs,
+        )
+    start_ok, start = parse_calendar_date(valid_from["values"][0])
+    end_ok, end = parse_calendar_date(valid_to["values"][0])
+    if not start_ok or not end_ok or start is None or end is None:
+        return _decision(
+            "ambiguous", "applicable", "validity_invalid_date",
+            "撤回日之前仍需核对有效期，但有效期日期不是合法公历日期，无法判断。", refs,
+        )
+    if review < start or review > end:
+        return _decision(
+            "reject", "applicable", "validity_not_in_period",
+            "审核基准日 {} 早于撤回日 {}，但不在有效期 {} 至 {} 内。".format(
+                review.isoformat(), withdrawal.isoformat(), start.isoformat(), end.isoformat()
+            ),
+            refs,
+        )
+    return _decision(
+        "pass", "applicable", "valid_before_withdrawal",
+        "审核基准日 {} 早于撤回日 {}，且有效期 {} 至 {} 覆盖该日期。".format(
+            review.isoformat(), withdrawal.isoformat(), start.isoformat(), end.isoformat()
+        ),
+        refs,
+    )
+
+
 HANDLERS = {
     "R001": _judge_r001,
     "R002": _judge_r002,
@@ -2777,6 +3355,12 @@ HANDLERS = {
     "R040": _judge_r040,
     "R041": _judge_r041,
     "R042": _judge_r042,
+    "R043": _judge_r043,
+    "R044": _judge_r044,
+    "R045": _judge_r045,
+    "R046": _judge_r046,
+    "R047": _judge_r047,
+    "R048": _judge_r048,
     "B001": _judge_b001,
 }
 
@@ -2806,6 +3390,12 @@ VERSION_SUPPORT = {
     "R040": ("3.0",),
     "R041": ("3.0",),
     "R042": ("3.0",),
+    "R043": ("3.0",),
+    "R044": ("3.0",),
+    "R045": ("3.0",),
+    "R046": ("3.0",),
+    "R047": ("3.0",),
+    "R048": ("3.0",),
 }
 
 
