@@ -271,12 +271,36 @@ def _b001_voided_materials(facts_by_name, evidence_index) -> set:
     return voided
 
 
-def _b001_collect(facts, evidence_index, role_by_material, roles, voided_materials):
+def _b001_voided_objects(facts_by_name) -> set:
+    """Label objects carrying a clear ``void_mark=true`` (第 5 项: 作废证据失效).
+
+    作废只对「标注作废的那张标签」生效：同一张实拍图上并排贴着一张有效新标签和
+    一张作废旧标签时，按 material 作废会把整页的证据一起作废，导致误判 reject。
+    """
+    voided = set()
+    for fact in facts_by_name.get("void_mark") or []:
+        if fact.get("status") != FACT_OBSERVED:
+            continue
+        if as_bool(fact.get("value")) is not True:
+            continue
+        object_id = fact.get("object_id")
+        if isinstance(object_id, str) and object_id:
+            voided.add(object_id)
+    return voided
+
+
+def _b001_collect(
+    facts, evidence_index, role_by_material, roles, voided_materials, voided_objects=None,
+):
     """Split one fact key into observed / voided values plus status flags.
 
     Role filtering is best-effort: a fact whose evidence carries no material
     role is still consumed, because dropping it would turn a readable value
     into a false ``absent``.
+
+    Voiding is object-scoped whenever B tells us which label the fact belongs to
+    (``object_id``); the page-level ``material`` rule is only a legacy fallback
+    for outputs that predate the v1.1 objects.
     """
     collected = {
         "values": [],
@@ -301,8 +325,15 @@ def _b001_collect(facts, evidence_index, role_by_material, roles, voided_materia
             value = normalize_text(fact.get("value"))
             if not value:
                 continue
-            materials = _b001_incident_materials(fact, evidence_index)
-            if materials and voided_materials and materials <= voided_materials:
+            object_id = fact.get("object_id")
+            if isinstance(object_id, str) and object_id:
+                is_voided = object_id in (voided_objects or ())
+            else:
+                materials = _b001_incident_materials(fact, evidence_index)
+                is_voided = bool(
+                    materials and voided_materials and materials <= voided_materials
+                )
+            if is_voided:
                 collected["voided"].append(value)
             else:
                 collected["values"].append(value)
@@ -396,65 +427,76 @@ def _b001_item1(model, number, declared_model):
 
     refs = model["refs"] + number["refs"]
 
+    model_result = None
     if model["values"]:
         if not declared_model:
-            return _b001_result(
+            model_result = _b001_result(
                 _ITEM_UNKNOWN, "declared_model_unknown",
                 "包装型号已读到，但申报信息没有给出申报型号，无法比对。", refs,
             )
-        if model_key(model["values"][0]) != model_key(declared_model):
-            return _b001_result(
+        elif model_key(model["values"][0]) != model_key(declared_model):
+            model_result = _b001_result(
                 _ITEM_REJECT, "model_mismatch",
                 "包装标签型号 {} 与申报型号 {} 不一致。".format(model["values"][0], declared_model),
                 refs,
             )
     elif model["voided"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_REJECT, "valid_label_missing",
             "唯一可见的标签已清楚标注作废，作废标签不能单独用于满足型号与材料编号要求。", refs,
         )
     elif model["unreadable"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_UNKNOWN, "model_unreadable",
             "包装型号区域不可读，不能用申报型号补图像中不可读的事实。", refs,
         )
     elif model["absent"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_REJECT, "model_missing", "包装标签没有型号字段。", refs,
         )
     elif model["not_submitted"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_REJECT, "package_not_submitted",
             "B001 要求随商品提交包装实拍图，本单元未提交包装材料，按不符合处理。", refs,
         )
     else:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_UNKNOWN, "model_unknown", "包装型号没有可判读的事实，无法核验。", refs,
         )
 
+    number_result = None
     if number["values"]:
         ok, detail = check_material_number(number["values"][0])
         if not ok:
-            return _b001_result(_ITEM_REJECT, "material_number_invalid", detail, refs)
+            number_result = _b001_result(_ITEM_REJECT, "material_number_invalid", detail, refs)
     elif number["unreadable"]:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_UNKNOWN, "material_number_unreadable",
             "包装材料编号区域不可读，无法核验形态。", refs,
         )
     elif number["absent"]:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_REJECT, "material_number_missing", "包装标签没有材料编号字段。", refs,
         )
     elif number["not_submitted"]:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_REJECT, "package_not_submitted",
             "B001 要求随商品提交包装实拍图，本单元未提交包装材料，按不符合处理。", refs,
         )
     else:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_UNKNOWN, "material_number_unknown",
             "包装材料编号没有可判读的事实，无法核验。", refs,
         )
+
+    # 总则：已经确认的不满足项优先，另一字段的「未知」不得把 reject 改成 ambiguous。
+    # 例如型号被遮挡（unknown）但材料编号已确认形态非法（reject）时，结论必须是 reject。
+    for result in (model_result, number_result):
+        if result is not None and result["status"] == _ITEM_REJECT:
+            return result
+    for result in (model_result, number_result):
+        if result is not None and result["status"] == _ITEM_UNKNOWN:
+            return result
 
     return _b001_result(_ITEM_PASS, "item1_ok", "第 1 项：型号与材料编号字段齐备且形态合法。", refs)
 
@@ -807,7 +849,7 @@ def _b001_has_signal(collected):
     )
 
 
-def _b001_label_state(view, facts_by_name, evidence_index, voided_materials):
+def _b001_label_state(view, facts_by_name, evidence_index, voided_materials, voided_objects=None):
     """Cluster package-side facts per label object and read the v1.1 relations.
 
     第 1/2 项判断的是「同一张标签上有型号与材料编号」，所以必须按 B 给出的
@@ -836,7 +878,10 @@ def _b001_label_state(view, facts_by_name, evidence_index, voided_materials):
         ]
 
     def collect_on(object_id, key):
-        return _b001_collect(facts_on(object_id, key), evidence_index, {}, None, voided_materials)
+        return _b001_collect(
+            facts_on(object_id, key), evidence_index, {}, None,
+            voided_materials, voided_objects,
+        )
 
     labels = []
     for object_id, kind in sorted(objects.items()):
@@ -955,10 +1000,12 @@ def _judge_b001(context, view, evidence_index, artifact):
         if isinstance(material, dict)
     }
     voided_materials = _b001_voided_materials(facts_by_name, evidence_index)
+    voided_objects = _b001_voided_objects(facts_by_name)
 
     def collect(key, roles=None):
         return _b001_collect(
-            facts_by_name.get(key) or [], evidence_index, role_by_material, roles, voided_materials
+            facts_by_name.get(key) or [], evidence_index, role_by_material, roles,
+            voided_materials, voided_objects,
         )
 
     applicability, blocked = _b001_applicability(metadata)
@@ -970,10 +1017,19 @@ def _judge_b001(context, view, evidence_index, artifact):
     declared_model = _b001_declared_model(metadata)
 
     # 包装侧：v1.1 按标签对象聚合（第 1/2 项要求「同一张标签」），旧格式回落到按 key 收集。
-    state = _b001_label_state(view, facts_by_name, evidence_index, voided_materials)
+    state = _b001_label_state(
+        view, facts_by_name, evidence_index, voided_materials, voided_objects,
+    )
+    chosen_object = None
     if state is not None:
-        package_model = _b001_merge_collect(label["model"] for label in state["labels"])
-        package_number = _b001_merge_collect(label["number"] for label in state["labels"])
+        # 作废标签不能参与「同一张标签」的比较：只合并有效标签；全都作废时才回看
+        # 作废值，让第 1 项给出 valid_label_missing。
+        usable = state["active"] or state["labels"]
+        package_model = _b001_merge_collect(label["model"] for label in usable)
+        package_number = _b001_merge_collect(label["number"] for label in usable)
+        chosen = state.get("chosen") or {}
+        if isinstance(chosen.get("object_id"), str):
+            chosen_object = chosen["object_id"]
         if not _b001_has_signal(package_model):
             package_model = collect("model", _PACKAGE_ROLES)
         if not _b001_has_signal(package_number):
@@ -1010,14 +1066,25 @@ def _judge_b001(context, view, evidence_index, artifact):
             state_refs.extend(label["refs"])
 
     def relation(name):
-        # B 自己发的关系事实优先（carrier / same_label / tag_link_visible 是抽取阶段
-        # 的观测结论）；只有 B 没发或发了 unknown 时，才用 objects/relations 推。
+        # 取信规则（与 B 的约定，见 docs/team_a_b001.md §5.2）：
+        #   1. 同一标签对象上的事实 > 全单元事实：B 的 carrier / same_label /
+        #      tag_link_visible 是对某个标签的直接观测，多标签页面上另一张标签的
+        #      事实不能替当前标签作答；
+        #   2. B 的事实 > v1.1 relations 的端点推断：relations 只说明标签附着在
+        #      什么 kind 的对象上，粒度更粗，作为事实缺失时的兜底；
+        #   3. 两者都没有时才交给第 2 项判 unknown。
+        all_facts = facts_by_name.get(name) or []
+        scoped = [
+            fact for fact in all_facts
+            if chosen_object is not None and fact.get("object_id") == chosen_object
+        ]
+        candidates = scoped or all_facts
         observed = [
-            fact for fact in (facts_by_name.get(name) or [])
+            fact for fact in candidates
             if fact.get("status") in (FACT_OBSERVED, FACT_UNREADABLE)
         ]
         if observed or state_relations is None:
-            facts = facts_by_name.get(name) or []
+            facts = candidates
             refs = _evidence_refs(facts, evidence_index)
         else:
             facts = state_relations.get(name) or []
@@ -1142,6 +1209,29 @@ def _number(value):
         return None
 
 
+_SPLIT_FIELDS = re.compile(r"[；;]")
+
+
+def _split_field_segments(text):
+    """Split one OCR text blob into ``字段：值`` segments.
+
+    B sometimes joins several field lines into a single ``evidence_text`` with
+    ``；``.  Only a following piece that itself looks like a new field line
+    starts a new segment, so a value that legitimately contains a semicolon is
+    not truncated.
+    """
+    segments = []
+    for part in _SPLIT_FIELDS.split(text):
+        part = part.strip()
+        if not part:
+            continue
+        if segments and _FIELD_LINE.match(part) is None:
+            segments[-1] = segments[-1] + "；" + part
+        else:
+            segments.append(part)
+    return segments
+
+
 def _text_lines(evidence_index):
     """B's OCR text lines in a stable order, paired with their evidence id."""
     items = sorted(
@@ -1156,7 +1246,8 @@ def _text_lines(evidence_index):
     for item in items:
         text = item.get("evidence_text")
         if isinstance(text, str) and text.strip():
-            lines.append((text.strip(), item.get("evidence_id"), item.get("material_id")))
+            for segment in _split_field_segments(text.strip()):
+                lines.append((segment, item.get("evidence_id"), item.get("material_id")))
     return lines
 
 
@@ -1604,53 +1695,96 @@ def _face_of(context, material_id):
     return None
 
 
-def _judge_r041(context, view, evidence_index, artifact):
-    front = _field(view, evidence_index, ("weight_front", "front_weight"), ("正面标称重量",))
-    back = _field(view, evidence_index, ("weight_back", "back_weight"), ("背面标称重量",))
+_WEIGHT_LABELS = ("标称重量", "标称重", "重量")
+_R041_FACE_CN = {"front": "正面", "back": "背面"}
 
-    if front["status"] == FACT_OBSERVED and back["status"] == FACT_OBSERVED:
-        pairs = [(front, "正面"), (back, "背面")]
-    else:
-        # No typed front/back facts: split B's "标称重量" lines by the declared face.
-        readings = {"front": [], "back": []}
-        unknown_face = []
-        for text, evidence_id, material_id in _text_lines(evidence_index):
-            match = _FIELD_LINE.match(text)
-            if match is None or normalize_text(match.group("label")) not in ("标称重量", "标称重", "重量"):
-                continue
-            value = match.group("value").strip()
-            face = _face_of(context, material_id)
-            if _is_unreadable(value):
-                if face in readings:
-                    readings[face].append(None)
-                continue
-            if face in readings:
-                readings[face].append((normalize_text(value), evidence_id))
-            else:
-                unknown_face.append(material_id)
-        if any(None in readings[face] for face in readings):
+
+def _r041_text_sides(context, evidence_index):
+    """Read 标称重量 lines and assign each to the declared front/back face.
+
+    B joins several field lines into one ``evidence_text`` with ``；``, so the
+    lines are split first.  Duplicates on the same side with the same value are
+    collapsed (their evidence is kept); two different values on one side are a
+    conflict rather than an arbitrary pick.
+    """
+    readings = {"front": [], "back": []}
+    unreadable = {"front": False, "back": False}
+    for text, evidence_id, material_id in _text_lines(evidence_index):
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            continue
+        if normalize_text(match.group("label")) not in _WEIGHT_LABELS:
+            continue
+        face = _face_of(context, material_id)
+        if face not in readings:
+            continue
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable[face] = True
+            continue
+        readings[face].append((normalize_text(value), evidence_id))
+
+    sides = {}
+    conflict = False
+    for face in ("front", "back"):
+        entries = readings[face]
+        values = {value for value, _ in entries}
+        if len(values) > 1:
+            conflict = True
+        elif values:
+            sides[face] = {
+                "value": values.pop(),
+                "refs": sorted({evidence_id for _, evidence_id in entries}),
+            }
+    return {"sides": sides, "unreadable": unreadable, "conflict": conflict}
+
+
+def _judge_r041(context, view, evidence_index, artifact):
+    typed = {
+        "front": _field(view, evidence_index, ("weight_front", "front_weight"), ("正面标称重量",)),
+        "back": _field(view, evidence_index, ("weight_back", "back_weight"), ("背面标称重量",)),
+    }
+    sides = {}
+    for face, field in typed.items():
+        if field["status"] == FACT_OBSERVED and field["value"]:
+            sides[face] = {"value": field["value"], "refs": list(field["refs"])}
+
+    unreadable_face = False
+    if len(sides) < 2:
+        # 没有类型化的正/反面事实时，按声明的 face_id 拆分 B 的证据原文。
+        fallback = _r041_text_sides(context, evidence_index)
+        if fallback["conflict"]:
+            return _decision(
+                "ambiguous", "applicable", "weight_conflict",
+                "同一侧的标称重量读到了不同的值，无法确定以哪一个为准。",
+                sorted({ref for entry in fallback["sides"].values() for ref in entry["refs"]}),
+            )
+        for face, entry in fallback["sides"].items():
+            if face not in sides:
+                sides[face] = entry
+        unreadable_face = fallback["unreadable"]["front"] or fallback["unreadable"]["back"]
+
+    side_refs = sorted({ref for entry in sides.values() for ref in entry["refs"]})
+    if len(sides) < 2:
+        if unreadable_face:
             return _decision(
                 "ambiguous", "applicable", "weight_unreadable",
-                "至少一侧的标称重量不可读，不能完成两侧比较，按证据不足处理。", [],
+                "至少一侧的标称重量不可读，不能完成两侧比较，按证据不足处理。", side_refs,
             )
-        if len(readings["front"]) == 1 and len(readings["back"]) == 1:
-            pairs = [
-                ({"value": readings["front"][0][0], "refs": [readings["front"][0][1]]}, "正面"),
-                ({"value": readings["back"][0][0], "refs": [readings["back"][0][1]]}, "背面"),
-            ]
-        else:
-            return _decision(
-                "ambiguous", "applicable", "weight_unknown",
-                "无法确认正面与背面的标称重量各读到了哪一个，按证据不足处理。", [],
-            )
+        return _decision(
+            "ambiguous", "applicable", "weight_unknown",
+            "无法确认正面与背面的标称重量各读到了哪一个，按证据不足处理。", side_refs,
+        )
 
     grams = {}
     refs = []
-    for field, label_cn in pairs:
-        refs.extend(field["refs"])
-        status, amount, unit = _measure(field["value"], _WEIGHT_UNITS)
+    for face in ("front", "back"):
+        entry = sides[face]
+        label_cn = _R041_FACE_CN[face]
+        refs.extend(entry["refs"])
+        status, amount, unit = _measure(entry["value"], _WEIGHT_UNITS)
         if status == "bad":
-            return _decision("reject", "applicable", "weight_invalid", f"{label_cn}“{field['value']}”不是带单位的数值。", refs)
+            return _decision("reject", "applicable", "weight_invalid", f"{label_cn}“{entry['value']}”不是带单位的数值。", refs)
         if status == "unit":
             return _decision(
                 "reject", "applicable", "weight_unit_invalid",
@@ -1658,10 +1792,10 @@ def _judge_r041(context, view, evidence_index, artifact):
             )
         if amount <= 0:
             return _decision("reject", "applicable", "weight_invalid", f"{label_cn}必须大于零，当前为 {amount:g}。", refs)
-        grams[label_cn] = amount * 1000 if unit == "kg" else amount
+        grams[face] = amount * 1000 if unit == "kg" else amount
 
-    larger = max(grams["正面"], grams["背面"])
-    gap = abs(grams["正面"] - grams["背面"])
+    larger = max(grams["front"], grams["back"])
+    gap = abs(grams["front"] - grams["back"])
     if gap > larger * 0.01:
         return _decision(
             "reject", "applicable", "weight_tolerance_exceeded",
