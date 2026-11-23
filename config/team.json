@@ -2,6 +2,7 @@
   "mode": "team",
   "extractor": "src.evidence.ocr_full:extract",
   "judge": "team_a:judge",
+  "annotator": "src.evidence.annotate_extractor:annotate",
   "rules": {
     "B001": {
       "thresholds_mm": {

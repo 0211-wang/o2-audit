@@ -88,7 +88,7 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 
 B001 的 BResult 交给 A 前检查 v1.1 的对象、关系方向、事实归属和证据引用。没有确认到的对象或关系用空数组或适当的关系状态。Stage 7 的关系字典需要先实现 v1.1 的对象与关系数组，才能接入 B001。共享夹具中的 `certificate_no` 和原因码由 A、B、C 核对后用于真实联调。
 
-`annotate` 与 `infer` 使用同一个已构建的产物目录。完成 B 侧实现后，在构建配置中加入 `"annotator": "src.evidence.annotate_extractor:annotate"`。函数签名为 `annotate(context, target, read_material)`，返回 `value`、`status` 和 `bbox`。`target` 原样提供官方指令及源页，`read_material(target["material_id"])` 返回目标材料字节。审核链从整单元材料计算官方 `label`。
+`annotate` 与 `infer` 使用同一个已构建的产物目录。构建配置里的 `"annotator": "src.evidence.annotate_extractor:annotate"` 已写入 `config/team.json`。函数签名为 `annotate(context, target, read_material)`，返回 `value`、`status` 和 `bbox`。`target` 原样提供官方指令及源页，`read_material(target["material_id"])` 返回目标材料字节。审核链从整单元材料计算官方 `label`：`src/annotation.py` 对每个目标调用同一个 `AuditPipeline.run_unit`，把它的 `prediction["label"]` 直接写入标注行，同一单元只审一次，多个目标共享 `audit_trace_id`。
 
 ```bash
 python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifacts BUILD_DIR --out ANNOTATIONS_JSONL
@@ -97,6 +97,8 @@ python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifact
 命令校验输入任务、目标、材料与精确源页，以及输出的八个官方字段。目标失败写入 `<out>.trace.jsonl`，其余目标继续。存在失败时命令返回非零，已经通过校验的标注仍会写入输出。没有 B 侧标注入口时，诊断写明配置或加载失败。
 
 M3 最终验收需由实际 A/B 实现跑公开数据。90 mm 附签在 3.0 应为 `pass`、3.1 应为 `reject`，79 mm 两版均应为 `pass`。三个公开标注目标使用官方 `validate_annotations.py` 在独立进程对照参考，核对值及类型、状态、整条规则的标签、材料、源页和 `IoU≥0.5`。
+
+`python -B tools/check_annotation_team.py` 跑上述链路：`build` → `infer` → `annotate` → 官方校验器，再核对每条标注的 `label` 等于 `infer` 对同一单元的结论、每个单元只审一次、校验器无 issue，并与公开参考比对值、状态与 bbox。没有 OCR 运行时（`requirements-ocr.txt`）时它报告 `skipped` 并返回 0。
 
 A 的 B001 入口接齐后，可运行 `python -B tools/check_b001_team.py --out runs/b001-team.json`。它用 v1.1 的合成 BResult 调用真实 A 判定和 C 流水线，覆盖双标签、连接可见/未知及 90 mm、79 mm 双版本边界。任一预期不符时返回非零，报告保留实际原因码。真实 OCR 验收继续使用公开图片。
 
