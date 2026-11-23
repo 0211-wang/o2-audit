@@ -205,6 +205,6 @@ python -B app.py serve --workspace runs/product-ui --host 127.0.0.1 --port 8765
 - **五大固定入口（P-UX-01）**：页面顶部快捷栏常驻 `导入全部规则`（P-TASK-01）、`单条真实构建`（P-TASK-04）、`证据定位`（P-TASK-07）、`候选激活`（P-TASK-13）、`版本回滚`（P-TASK-14）。
 - **五种核心视图（P-UX-04）**：`规则管理`、`构建状态`、`审核证据`、`版本比较`、`插件配置`。
 - **同屏五项可解释信息（P-UX-02）**：规则 ID/版本、冻结产物中的规则原文与 SHA-256（P-TASK-08）、结论与具体理由（自动关联 `sop/*.json` 的 `label_conditions` 条款说明）、原图材料/源页与归一化 `bbox` 画布高亮（P-TASK-07，兼容 B 抽取与 A 图形 `evidence_items`）、执行产物版本/哈希与 trace。
-- **R001–R060 建设台账（A-INCR-01）**：规则管理页内置 60 条进阶规则 + B001 双版本全量状态台账（SOP / Handler / 已导入 / 已构建 / 已推理），支持导出 CSV/JSON（`GET /api/ledger/export`）。
+- **R001–R060 建设台账（A-INCR-01）**：仓库常驻严格 60 行台账 [docs/rule_ledger_60.csv](docs/rule_ledger_60.csv)（由 `python -B tools/build_ledger.py` 生成、`--check` 与 `tests/test_ledger_60.py` 防漂移校验），同时规则管理页内置 60 条进阶规则 + B001 双版本动态状态台账并支持导出 CSV/JSON（`GET /api/ledger/export`）。
 - **三类结构化异常反馈（P-UX-03）**：坏规则导入（精确行号与错误码，保留合法规则）、构建失败（失败任务与异常导入汇总、幂等重试与中断续跑恢复）、评估插件失败（失败隔离、一键禁用与健康插件重跑）。
 - **重启持久化（P-TASK-16）**：重启 `app.py serve --workspace <同一目录>` 后，规则与导入批次、构建批次与任务尝试、审核运行与评估报告、版本快照与切换历史以及插件开关全部原样恢复且 ID 不变。

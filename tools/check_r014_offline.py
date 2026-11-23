@@ -29,7 +29,7 @@ def main():
         "test_annotate_extractor.py", "test_evidence_plugin.py",
         "test_standalone_protocol.py", "test_pipeline.py",
         "test_annotation.py", "test_iteration.py", "test_batch.py",
-        "test_product.py",
+        "test_product.py", "test_ledger_60.py",
     ]
     if has_judge:
         tests = PROJECT / "tests"
