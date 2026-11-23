@@ -5,7 +5,7 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Implemented rules: B001 (3.0 / 3.1), R001–R018, R031–R036, R037–R054 (3.0). Every other
+Implemented rules: B001 (3.0 / 3.1), R001–R018, R025–R036, R037–R054 (3.0). Every other
 rule returns a *legal* ``execution_status=error`` result instead of a guessed
 verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
@@ -49,14 +49,28 @@ R031–R036 (F06 警示与说明内容) 从包装/说明材料的 OCR 行文本�
 使用”允许字符间换行），spaced 把空白压成一个空格（“Keep dry”的英文精确比较要
 保留词间空格与大小写）。作废/矛盾/缺否定词等“确证违规”优先 reject；警示区域
 存在不可读行时才降为 ambiguous。
+
+R025–R030 (F05 图形标志) 是唯一一段不看文字、直接看图判定的规则。B 的抽取只给
+行文本，所以本模块用 ``team_a_graphics`` 在材料图片上做连通域分析，识别空心圆、
+三角点标、圆/方图标对、彩色圆点、星形与标志高度；pipeline 在 context 里注入
+``_material_root`` 让判定器能打开 ``relative_path``。A 自己量出来的标志以
+``evidence_items``（自带 bbox 与 fact）随结果返回，pipeline 校验后并入官方
+evidence，保证结论可回查。图画不出来、图里没有该类标志时，按“前提不成立”
+给 not_applicable，而不是硬判违规。
 """
 
 from __future__ import annotations
 
 import datetime as _datetime
+import os
 import re
 import unicodedata
 import urllib.parse
+
+try:  # 图形标志检测（F05）是可选的：缺 Pillow 时规则降级为证据不足。
+    import team_a_graphics
+except Exception:  # pragma: no cover - 只在依赖缺失的环境触发
+    team_a_graphics = None
 
 CONTRACT_VERSION = "team-0.2"
 
@@ -4184,6 +4198,449 @@ def _judge_r036(context, view, evidence_index, artifact):
     )
 
 
+# ---------------------------------------------------------------------------
+# F05 图形标志（R025–R030）
+#
+# 这些规则的判定对象是图上的几何标志，不是文字。B 的抽取只给行文本，所以本段
+# 直接用 ``team_a_graphics`` 读材料图片（pipeline 在 context 里注入
+# ``_material_root``）；A 自己测出来的标志以 ``evidence_items`` 形式带自己的
+# bbox 回传，官方协议允许 evidence 自带 bbox 与任意 fact 文案。
+# ---------------------------------------------------------------------------
+
+_F05_MIN_MARK_BOX = {"circle": 26, "triangle": 36, "square": 22, "star": 16, "dot": 7}
+
+
+def _f05_root(context):
+    root = context.get("_material_root")
+    return root if isinstance(root, str) and root else None
+
+
+def _f05_images(context):
+    """分析本单元包装侧材料，返回 ``[{material_id, page_index, analysis}]``。"""
+    root = _f05_root(context)
+    if root is None or team_a_graphics is None:
+        return []
+    images = []
+    for material in context.get("materials") or []:
+        if not isinstance(material, dict) or material.get("role") not in _PACKAGE_ROLES:
+            continue
+        relative = material.get("relative_path")
+        if not isinstance(relative, str) or not relative:
+            continue
+        result = team_a_graphics.analyze(os.path.join(root, relative))
+        if result is None:
+            continue
+        images.append({
+            "material_id": material.get("material_id"),
+            "page_index": material.get("page_index"),
+            "analysis": result,
+        })
+    return images
+
+
+def _f05_region(image):
+    """承载标志的标签区：除整页外框之外最大的方形框。"""
+    analysis = image["analysis"]
+    width = analysis["width"]
+    squares = [
+        mark
+        for mark in team_a_graphics.marks_of(analysis, "square_ring")
+        if min(mark["box"]) >= 40
+    ]
+    squares.sort(key=lambda mark: mark["box"][0] * mark["box"][1], reverse=True)
+    for square in squares:
+        if square["box"][0] < width * 0.95:
+            return square
+    return squares[0] if squares else None
+
+
+def _f05_marks(image, kind, min_box=0, region=None):
+    marks = team_a_graphics.marks_of(image["analysis"], kind, min_box)
+    if region is None:
+        return marks
+    rx0, ry0, rx1, ry1 = region["pixels"]
+    inside = []
+    for mark in marks:
+        # A mark must sit *inside* the label region, not merely have its centre
+        # there: the page border is a big square ring whose centre happens to
+        # fall inside every label frame. Compare pixel boxes.
+        mx0, my0, mx1, my1 = mark["pixels"]
+        if mx0 < rx0 or my0 < ry0 or mx1 > rx1 or my1 > ry1:
+            continue
+        inside.append(mark)
+    return inside
+
+
+def _f05_item(image, fact, mark=None):
+    item = {"material_id": image["material_id"], "page_index": image["page_index"], "fact": fact}
+    if mark is not None:
+        item["bbox"] = mark["bbox"]
+    return item
+
+
+def _f05_box_text(mark):
+    x0, y0, x1, y1 = mark["bbox"]
+    return "bbox=[%.3f,%.3f,%.3f,%.3f]" % (x0, y0, x1, y1)
+
+
+def _f05_hole_marks(image, ring):
+    """Ring 内部包围区里的其它符号（R025/R026 用它判“圆内有字/点”。"""
+    found = []
+    for mark in image["analysis"]["marks"]:
+        if mark is ring:
+            continue
+        x, y = team_a_graphics.center(mark)
+        if team_a_graphics.hole_contains(ring, x, y):
+            found.append(mark)
+    return found
+
+
+def _f05_largest(marks):
+    if not marks:
+        return None
+    return max(marks, key=lambda mark: mark["box"][0] * mark["box"][1])
+
+
+def _f05_declared_mark(context):
+    value = _metadata(context, "declared_mark_type", "mark_type")
+    return normalize_text(str(value)) if value is not None else ""
+
+
+def _judge_r025(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验圆标。", [],
+        )
+    circles, solids, vague = [], [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        circles.extend(_f05_marks(image, "circle_ring", _F05_MIN_MARK_BOX["circle"], region))
+        solids.extend(_f05_marks(image, "solid", 18, region))
+        vague.extend(_f05_marks(image, "ring", _F05_MIN_MARK_BOX["circle"], region))
+    if circles:
+        circle = _f05_largest(circles)
+        image = next(item for item in images if circle in item["analysis"]["marks"])
+        inner = _f05_hole_marks(image, circle)
+        if inner:
+            return _decision(
+                "reject", "applicable", "hollow_circle_contains_text",
+                "圆标内部还有其它可见内容，不符合“闭合空心圆、圆内不得有文字”。",
+                [], evidence_items=[_f05_item(image, "圆标：圆内有内容 " + _f05_box_text(circle), circle)],
+            )
+        return _decision(
+            "pass", "applicable", "hollow_circle_complete",
+            "包装展示了闭合空心圆，圆内没有文字。",
+            [], evidence_items=[_f05_item(image, "圆标：闭合空心圆 " + _f05_box_text(circle), circle)],
+        )
+    if solids:
+        solid = _f05_largest(solids)
+        image = next(item for item in images if solid in item["analysis"]["marks"])
+        return _decision(
+            "reject", "applicable", "solid_circle",
+            "包装上的圆标是实心圆，不是闭合空心圆。",
+            [], evidence_items=[_f05_item(image, "圆标：实心圆 " + _f05_box_text(solid), solid)],
+        )
+    if vague:
+        mark = _f05_largest(vague)
+        return _decision(
+            "ambiguous", "applicable", "circle_shape_uncertain",
+            "检测到近似圆形轮廓，但无法确认是否闭合空心圆。",
+            [], evidence_items=[_f05_item(images[0], "圆标：轮廓不确定 " + _f05_box_text(mark), mark)],
+        )
+    return _decision(
+        "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+        "包装上没有出现圆标，本条“申报使用圆标”的前提不成立，规则不施加约束。", [],
+    )
+
+
+def _judge_r026(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验三角点标。", [],
+        )
+    triangles, dots = [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        triangles.extend(_f05_marks(image, "triangle_ring", _F05_MIN_MARK_BOX["triangle"], region))
+        dots.extend(_f05_marks(image, "solid", _F05_MIN_MARK_BOX["dot"], region))
+    if not triangles:
+        if dots:
+            return _decision(
+                "ambiguous", "applicable", "triangle_uncertain",
+                "检测到点状符号但没有闭合三角形边框，无法确认三角点标结构。", [],
+            )
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "包装上没有出现三角点标，规则不施加约束。", [],
+        )
+    triangle = _f05_largest(triangles)
+    image = next(item for item in images if triangle in item["analysis"]["marks"])
+    inner = [mark for mark in _f05_hole_marks(image, triangle) if mark["kind"] == "solid"]
+    if len(inner) == 1:
+        return _decision(
+            "pass", "applicable", "triangle_dot_complete",
+            "三角点标由闭合三角形边框和框内一个实心点组成。",
+            [], evidence_items=[_f05_item(image, "三角点标：闭合三角+框内 1 点 " + _f05_box_text(triangle), triangle)],
+        )
+    if len(inner) > 1:
+        return _decision(
+            "reject", "applicable", "multiple_dots",
+            "三角点标框内有 %d 个点，规则要求框内恰好一个实心点。" % len(inner),
+            [], evidence_items=[_f05_item(image, "三角点标：框内 %d 点" % len(inner), triangle)],
+        )
+    outside = [mark for mark in dots if mark not in inner]
+    if outside:
+        dot = _f05_largest(outside)
+        return _decision(
+            "reject", "applicable", "dot_outside_triangle",
+            "实心点不在三角形边框内。",
+            [], evidence_items=[_f05_item(image, "三角点标：点在框外 " + _f05_box_text(dot), dot)],
+        )
+    return _decision(
+        "reject", "applicable", "dot_missing",
+        "三角形边框内没有实心点，三角点标结构不完整。",
+        [], evidence_items=[_f05_item(image, "三角点标：框内无点 " + _f05_box_text(triangle), triangle)],
+    )
+
+
+def _judge_r027(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验成对图标次序。", [],
+        )
+    circles, squares = [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        circles.extend(_f05_marks(image, "circle_ring", _F05_MIN_MARK_BOX["circle"], region))
+        squares.extend(
+            mark
+            for mark in _f05_marks(image, "square_ring", _F05_MIN_MARK_BOX["square"], region)
+            if mark is not region
+        )
+    if not circles and not squares:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "包装上没有出现圆标或方标，规则不施加约束。", [],
+        )
+    if not circles or not squares:
+        present = "圆标" if circles else "方标"
+        return _decision(
+            "reject", "applicable", "paired_marks_missing",
+            "包装正视图只有%s，规则要求圆标与方标同时出现。" % present, [],
+        )
+    circle = _f05_largest(circles)
+    square = _f05_largest(squares)
+    image = next(item for item in images if circle in item["analysis"]["marks"])
+    circle_x, circle_y = team_a_graphics.center(circle)
+    square_x, square_y = team_a_graphics.center(square)
+    items = [
+        _f05_item(image, "圆标 " + _f05_box_text(circle), circle),
+        _f05_item(image, "方标 " + _f05_box_text(square), square),
+    ]
+    if circle_x < square_x:
+        return _decision(
+            "pass", "applicable", "circle_left_of_square",
+            "圆标与方标同时出现，圆标中心位于方标中心左侧。", [], evidence_items=items,
+        )
+    return _decision(
+        "reject", "applicable", "circle_not_left_of_square",
+        "圆标中心没有位于方标中心左侧（上下排列或左右次序相反）。", [], evidence_items=items,
+    )
+
+
+def _judge_r028(context, view, evidence_index, artifact):
+    declared = _metadata(context, "declared_color_version", "declared_color_name", "color_version")
+    expected = None
+    if declared is not None:
+        text = normalize_text(str(declared)).lower()
+        if "蓝" in text or "blue" in text:
+            expected = "blue"
+        elif "黄" in text or "yellow" in text:
+            expected = "yellow"
+    if expected is None:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "任务没有声明蓝版或黄版，规则不施加约束。", [],
+        )
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验颜色编码。", [],
+        )
+    if str(_metadata(context, "image_color_mode") or "").lower() == "grayscale":
+        return _decision(
+            "ambiguous", "applicable", "color_undetermined",
+            "任务标注为黑白照片，无法判断圆点颜色。", [],
+        )
+    dots, colors = [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        for mark in _f05_marks(image, "solid", 8, region):
+            color = team_a_graphics.color_name(team_a_graphics.mean_color(image["analysis"], mark))
+            if color in ("blue", "yellow", "other"):
+                dots.append((image, mark, color))
+                colors.append(color)
+    if not dots:
+        return _decision(
+            "reject", "applicable", "color_dot_missing",
+            "标识区没有找到彩色圆点，无法满足“%s须包含%s色圆点”。"
+            % ("蓝版" if expected == "blue" else "黄版", "蓝" if expected == "blue" else "黄"),
+            [],
+        )
+    matches = [entry for entry in dots if entry[2] == expected]
+    if matches:
+        image, mark, _ = matches[0]
+        return _decision(
+            "pass", "applicable", "color_dot_matches",
+            "标识区包含与声明版本一致的%s色圆点。" % ("蓝" if expected == "blue" else "黄"),
+            [], evidence_items=[_f05_item(image, "颜色编码：%s 色圆点" % expected, mark)],
+        )
+    if all(color == "gray" for color in colors) or not colors:
+        return _decision(
+            "ambiguous", "applicable", "color_undetermined",
+            "圆点在图片中是灰阶，无法判断实际颜色。", [],
+        )
+    image, mark, color = dots[0]
+    return _decision(
+        "reject", "applicable", "color_dot_mismatch",
+        "圆点颜色为%s，与声明的%s版不一致。" % (color, "蓝" if expected == "blue" else "黄"),
+        [], evidence_items=[_f05_item(image, "颜色编码：%s 色圆点" % color, mark)],
+    )
+
+
+def _judge_r029(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验图标数量。", [],
+        )
+    stars = []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        stars.extend(
+            mark
+            for mark in _f05_marks(image, "star", _F05_MIN_MARK_BOX["star"], region)
+            if mark["area"] >= 120
+        )
+    if len(stars) == 3:
+        image = next(item for item in images if stars[0] in item["analysis"]["marks"])
+        return _decision(
+            "pass", "applicable", "three_stars",
+            "包装正面恰好出现三个实心星形标志。",
+            [], evidence_items=[_f05_item(image, "图标数量：3 个实心星形", stars[0])],
+        )
+    if stars:
+        return _decision(
+            "reject", "applicable", "star_count_mismatch",
+            "包装正面检测到 %d 个实心星形标志，规则要求恰好三个。" % len(stars), [],
+        )
+    return _decision(
+        "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+        "包装上没有出现星形标志，规则不施加约束。", [],
+    )
+
+
+def _judge_r030(context, view, evidence_index, artifact):
+    views = _metadata(context, "is_standard_front_view")
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法测量标志相对高度。", [],
+        )
+    marker = None
+    image = None
+    for candidate in images:
+        region = _f05_region(candidate)
+        if region is None:
+            continue
+        pool = (
+            _f05_marks(candidate, "triangle_ring", 30, region)
+            + _f05_marks(candidate, "circle_ring", 26, region)
+            + [mark for mark in _f05_marks(candidate, "star", 16, region) if mark["area"] >= 120]
+        )
+        if pool:
+            marker = _f05_largest(pool)
+            image = candidate
+            break
+    if marker is None:
+        return _decision(
+            "ambiguous", "applicable", "marker_measurement_unavailable",
+            "没有找到可用作“练习标志”的图形，无法测量相对高度。", [],
+        )
+    if views is False:
+        return _decision(
+            "ambiguous", "applicable", "non_standard_view",
+            "任务标注该图不是标准正视图，无法判定比例。", [],
+        )
+    text_height = None
+    for evidence in (view or {}).get("evidence_for_height") or []:
+        text_height = evidence
+        break
+    if text_height is None:
+        text_height = _f05_text_height(view, evidence_index, image["material_id"])
+    if not text_height:
+        return _decision(
+            "ambiguous", "applicable", "text_height_unknown",
+            "缺少同组型号文字的可用高度，无法计算 1.5 倍比例。", [],
+        )
+    marker_height = marker["bbox"][3] - marker["bbox"][1]
+    ratio = marker_height / text_height if text_height else 0.0
+    item = _f05_item(image, "标志高度 %.3f / 文字高度 %.3f" % (marker_height, text_height), marker)
+    if ratio >= 1.5 - 1e-6:
+        return _decision(
+            "pass", "applicable", "mark_height_ok",
+            "标志高度为文字字符高度的 %.2f 倍，不小于 1.5 倍。" % ratio, [],
+            evidence_items=[item],
+        )
+    return _decision(
+        "reject", "applicable", "mark_too_small",
+        "标志高度只有文字字符高度的 %.2f 倍，小于 1.5 倍。" % ratio, [],
+        evidence_items=[item],
+    )
+
+
+def _f05_text_height(view, evidence_index, material_id):
+    """型号文字行的高度（归一化），来自 B 的 evidence bbox。"""
+    best = None
+    for evidence_id, evidence in (evidence_index or {}).items():
+        if not isinstance(evidence, dict):
+            continue
+        if evidence.get("material_id") != material_id:
+            continue
+        bbox = evidence.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        text = evidence.get("evidence_text") or ""
+        if "型号" not in text:
+            continue
+        try:
+            height = float(bbox[3]) - float(bbox[1])
+        except (TypeError, ValueError):
+            continue
+        if height > 0 and (best is None or height > best):
+            best = height
+    return best
+
+
 HANDLERS = {
     "R001": _judge_r001,
     "R002": _judge_r002,
@@ -4221,6 +4678,12 @@ HANDLERS = {
     "R052": _judge_r052,
     "R053": _judge_r053,
     "R054": _judge_r054,
+    "R025": _judge_r025,
+    "R026": _judge_r026,
+    "R027": _judge_r027,
+    "R028": _judge_r028,
+    "R029": _judge_r029,
+    "R030": _judge_r030,
     "R031": _judge_r031,
     "R032": _judge_r032,
     "R033": _judge_r033,
@@ -4250,6 +4713,12 @@ VERSION_SUPPORT = {
     "R016": ("3.0",),
     "R017": ("3.0",),
     "R018": ("3.0",),
+    "R025": ("3.0",),
+    "R026": ("3.0",),
+    "R027": ("3.0",),
+    "R028": ("3.0",),
+    "R029": ("3.0",),
+    "R030": ("3.0",),
     "R037": ("3.0",),
     "R038": ("3.0",),
     "R039": ("3.0",),
@@ -4384,7 +4853,15 @@ def _has_dangling_refs(b_result, evidence_index):
     return False
 
 
-def _decision(verdict, applicability, reason_code, reason, evidence_refs, items=None):
+def _decision(
+    verdict,
+    applicability,
+    reason_code,
+    reason,
+    evidence_refs,
+    items=None,
+    evidence_items=None,
+):
     decision = {
         "verdict": verdict,
         "applicability": applicability,
@@ -4394,6 +4871,11 @@ def _decision(verdict, applicability, reason_code, reason, evidence_refs, items=
     }
     if items is not None:
         decision["items"] = list(items)
+    if evidence_items is not None:
+        # A-side evidence the judge measured itself (F05 graphics). The pipeline
+        # validates these and appends them to the official evidence list, so the
+        # bbox A used to reach the verdict stays auditable.
+        decision["evidence_items"] = list(evidence_items)
     return decision
 
 
@@ -4418,6 +4900,8 @@ def _ar_result(unit_id, rule_id, decision):
     if "items" in decision:
         # Per-item trace for B001: the pipeline ignores it, reviewers do not.
         result["rule_results"][0]["items"] = decision["items"]
+    if "evidence_items" in decision:
+        result["evidence_items"] = decision["evidence_items"]
     return result
 
 
