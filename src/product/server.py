@@ -104,6 +104,20 @@ class ProductRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.store.get_overview())
                 return
 
+            if method == "GET" and path == "/api/ledger":
+                self._send_json(self.store.get_coverage_ledger())
+                return
+
+            if method == "GET" and path == "/api/ledger/export":
+                fmt = qparam("format", "json")
+                data, media_type, filename = self.store.export_coverage_ledger(fmt=fmt)
+                self._send_bytes(
+                    data,
+                    content_type=media_type,
+                    extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+                return
+
             parts = [unquote(seg) for seg in path.strip("/").split("/") if seg]
             if len(parts) < 2 or parts[0] != "api":
                 raise ProductError(f"未知接口: {path}", code="not_found", target=path, status_code=404)

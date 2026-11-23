@@ -644,6 +644,40 @@
         </div>
       </div>
 
+      <div class="card" id="card-rule-ledger">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">R001–R060 全量建设台账（60 条进阶 + B001 双版本）</h2>
+            <div class="card-sub">汇总 SOP 文档、规则引擎 handler、导入、真实构建与推理覆盖状态（对应 A-INCR-01）。</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm" onclick="loadLedger()">刷新台账</button>
+            <button class="btn btn-sm" onclick="window.location.href='/api/ledger/export?format=csv'">导出台账 CSV</button>
+            <button class="btn btn-sm" onclick="window.location.href='/api/ledger/export?format=json'">导出台账 JSON</button>
+          </div>
+        </div>
+        <div id="ledger-summary-bar" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;font-size:12px"></div>
+        <details>
+          <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--primary)">展开查看全部 62 条规则台账明细</summary>
+          <div class="table-wrap" style="margin-top:8px;max-height:360px;overflow-y:auto">
+            <table>
+              <thead>
+                <tr>
+                  <th>规则</th>
+                  <th>综合状态</th>
+                  <th>SOP</th>
+                  <th>Handler</th>
+                  <th>已导入</th>
+                  <th>构建状态</th>
+                  <th>推理单元（完成/错误）</th>
+                </tr>
+              </thead>
+              <tbody id="ledger-tbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">规则导入历史与异常行记录</h2>
@@ -1630,6 +1664,10 @@
               <span class="badge badge-muted">${esc(v.execution_status || "-")}</span>
             </div>
             <div style="font-size:13px"><strong>${esc(v.reason_code || v.error_code || "")}</strong> ${esc(v.reason || "")}</div>
+            ${v.sop_condition ? `<div style="margin-top:6px;padding:6px 8px;background:#fff;border:1px solid var(--border);border-radius:6px;font-size:12px">
+              <span class="badge badge-info">SOP 条款</span> <span>${esc(v.sop_condition.condition)}</span>
+              <div class="mono" style="color:var(--muted);margin-top:2px">${esc(v.sop_condition.sop_file)} · ${esc(v.sop_condition.bucket)}</div>
+            </div>` : ""}
           </div>
 
           <div class="explain-block">
@@ -2022,9 +2060,34 @@
       }
     }
 
+    async function loadLedger() {
+      const data = await api("/api/ledger");
+      const s = data.summary || {};
+      document.getElementById("ledger-summary-bar").innerHTML = `
+        <span class="badge badge-info">进阶规则: ${s.total_advanced || 0} 条</span>
+        <span class="badge badge-ok">SOP 就绪: ${s.sop_ready_count || 0}/60</span>
+        <span class="badge badge-ok">Handler 就绪: ${s.handler_ready_count || 0}/60</span>
+        <span class="badge badge-muted">已导入: ${s.imported_count || 0}/60</span>
+        <span class="badge badge-muted">已构建: ${s.built_completed_count || 0}/60</span>
+        <span class="badge badge-muted">已推理: ${s.inferred_completed_count || 0}/60</span>`;
+      const rows = [...(data.base_rules || []), ...(data.advanced_rules || [])];
+      document.getElementById("ledger-tbody").innerHTML = rows.map(r => {
+        const scls = r.status === "verified" || r.status === "built" ? "badge-ok" : r.status === "not_started" ? "badge-err" : "badge-info";
+        return `<tr>
+          <td><strong>${esc(r.rule_id)}</strong>@${esc(r.rule_version)}</td>
+          <td><span class="badge ${scls}">${esc(r.status)}</span></td>
+          <td>${r.sop_ready ? "✓" : "-"}</td>
+          <td>${r.handler_ready ? "✓" : "-"}</td>
+          <td>${r.imported ? "✓" : "-"}</td>
+          <td class="mono">${esc(r.build_status)}</td>
+          <td class="mono">${r.infer_units} (${r.infer_completed}/${r.infer_errors})</td>
+        </tr>`;
+      }).join("");
+    }
+
     async function refreshAll() {
       await loadOverview();
-      await Promise.all([loadRules(), loadBuilds(), loadRuns(), loadVersions(), loadPlugins(), loadEvaluations()]);
+      await Promise.all([loadRules(), loadLedger(), loadBuilds(), loadRuns(), loadVersions(), loadPlugins(), loadEvaluations()]);
     }
 
     refreshAll().catch(err => showToast("初始化加载失败: " + (err.reason || err)));

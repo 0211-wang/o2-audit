@@ -3,6 +3,8 @@
 from copy import deepcopy
 from importlib import import_module
 import json
+import math
+from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
@@ -128,13 +130,21 @@ def _judge_evidence_items(context, items, seen):
         material_id, page_index, fact = item.get("material_id"), item.get("page_index"), item.get("fact")
         if not isinstance(material_id, str) or material_id not in pages:
             raise StageError("judge_contract_invalid", f"{path}.material_id")
-        if page_index != pages[material_id]:
+        if type(page_index) is not int or page_index != pages[material_id]:
             raise StageError("judge_contract_invalid", f"{path}.page_index")
         if not isinstance(fact, str) or not fact.strip():
             raise StageError("judge_contract_invalid", f"{path}.fact")
         entry = {"material_id": material_id, "page_index": page_index, "fact": fact}
-        if item.get("bbox") is not None:
-            entry["bbox"] = item["bbox"]
+        box = item.get("bbox")
+        if box is not None:
+            if (
+                not isinstance(box, list)
+                or len(box) != 4
+                or any(type(coordinate) not in (int, float) or not math.isfinite(coordinate) for coordinate in box)
+                or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1)
+            ):
+                raise StageError("judge_contract_invalid", f"{path}.bbox")
+            entry["bbox"] = box
         identity = json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False)
         if identity in seen:
             continue
@@ -287,7 +297,7 @@ class AuditPipeline:
                 # F05 needs the image bytes: the judge gets the input root so it
                 # can open each material's relative_path. Other rules keep the
                 # exact context the extractor contract pins.
-                judge_context.setdefault("_material_root", str(input_path.absolute().parent))
+                judge_context.setdefault("_material_root", str(Path(input_path).absolute().parent))
             judged = _adapter_result(
                 stage, judge(judge_context, deepcopy(extracted), deepcopy(artifact)), unit_id
             )
@@ -297,6 +307,8 @@ class AuditPipeline:
             evidence = _official_evidence(context, extracted, judged, index=evidence_index)
             trace["evidence_refs"] = deepcopy(judged["evidence_refs"])
             trace["evidence_sources"] = {ref: evidence_index[ref] for ref in judged["evidence_refs"]}
+            if judged.get("evidence_items") is not None:
+                trace["judge_evidence_items"] = deepcopy(judged["evidence_items"])
             prediction.update(
                 execution_status="completed",
                 label=judged["verdict"],
