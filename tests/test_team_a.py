@@ -217,6 +217,24 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(result["execution_status"], "error")
         self.assertEqual(result["error_code"], "b_execution_error")
 
+    def test_duplicate_evidence_id_is_an_error_not_a_silent_collapse(self):
+        # Aligned with src/pipeline.py:72-73 (StageError("invalid_evidence_id")).
+        # judge() must not silently keep only the last line of evidence.
+        b_result = make_b_result()
+        b_result["evidence"].append(dict(b_result["evidence"][0]))
+        b_result["evidence"][1]["evidence_text"] = "材料编号：QLAB-753826"
+        result = judge(b_result=b_result)
+        self.assertEqual(result["execution_status"], "error")
+        self.assertEqual(result["error_code"], "invalid_evidence_id")
+        self.assertNotIn("verdict", result)
+
+    def test_blank_evidence_id_is_an_error(self):
+        b_result = make_b_result()
+        b_result["evidence"][0]["evidence_id"] = "  "
+        result = judge(b_result=b_result)
+        self.assertEqual(result["execution_status"], "error")
+        self.assertEqual(result["error_code"], "invalid_evidence_id")
+
 
 def make_multi_b_result(unit="unit-1", entries=()):
     """Build a B result with one batch_number fact per material, in the given order."""

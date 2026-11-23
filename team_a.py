@@ -4947,11 +4947,25 @@ def judge(context, b_result, artifact):
             f"{rule_id} 只实现了版本 {'、'.join(supported)}，收到 {context.get('rule_version')}。",
         )
 
-    evidence_index = {
-        item["evidence_id"]: item
-        for item in b_result.get("evidence") or []
-        if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
-    }
+    # 与 src/pipeline.py:67-87 的 _evidence_index 对齐：证据 id 为空、非字符串或
+    # 重复时 fail-loud（error + invalid_evidence_id），而不是用 dict 覆盖静默丢掉
+    # 除最后一条之外的所有证据行——静默覆盖会让判定在一份残缺的证据上得出看似
+    # 合法的结论。
+    evidence_index = {}
+    for item in b_result.get("evidence") or []:
+        if not isinstance(item, dict):
+            continue
+        evidence_id = item.get("evidence_id")
+        if (
+            not isinstance(evidence_id, str)
+            or not evidence_id.strip()
+            or evidence_id in evidence_index
+        ):
+            return _error_result(
+                unit_id, "invalid_evidence_id",
+                f"证据 id 为空、非字符串或重复：{evidence_id!r}。",
+            )
+        evidence_index[evidence_id] = item
     view = {
         "facts": _facts_by_name(b_result),
         "objects": _objects_by_id(b_result),
