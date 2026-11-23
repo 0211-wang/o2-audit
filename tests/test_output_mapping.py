@@ -36,10 +36,7 @@ class EvidenceMappingTests(unittest.TestCase):
 
         cases = json.loads((FIXTURES / "b001/cases.json").read_text(encoding="utf-8"))
         template = next(case for case in cases if case["name"] == "attached_tag_connection_observed")
-        official = os.environ.get("O2_OFFICIAL_DIR")
-        protocol = Protocol(Path(official)) if official else SimpleNamespace(
-            prediction_errors=lambda *args: [], safe_relative=lambda path: path.startswith("assets/"),
-        )
+        protocol = Protocol(os.environ.get("O2_OFFICIAL_DIR"))
         image = (FIXTURES / "r014/assets/placeholder.png").read_bytes()
 
         def line(text, y):

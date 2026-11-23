@@ -4,7 +4,7 @@ R014 使用共享联调检查。B001 正在接入对象关系和标注。C 维�
 
 ## 1. 安装与共享测试
 
-团队联调使用 Python 3.11 和仓库依赖锁。把官方题包解压到本地目录。只跑合成用例时可暂不设置 `O2_OFFICIAL_DIR`。
+团队联调使用 Python 3.11 和仓库依赖锁。仓库已内置协议 1.3.1 公开 Schema 与校验工具，五类官方命令（`build` / `infer` / `annotate` / `iterate` / `evaluate`）及 `version`、`batch-build` 无需设置 `O2_OFFICIAL_DIR` 即可独立运行；跑公开开发集与官方规则包时，设置 `O2_OFFICIAL_DIR`（或在子命令前传 `--official-dir`）即可覆盖默认协议目录并定位公开数据。容器入口见 `run.sh` 与 `Dockerfile`。
 
 ```bash
 python3.11 -m venv .venv

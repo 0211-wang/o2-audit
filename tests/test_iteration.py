@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from src.protocol import Protocol
+from src.protocol import Protocol, resolve_official_dir
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -17,10 +17,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 class IterationTests(unittest.TestCase):
     def setUp(self):
-        official = os.environ.get("O2_OFFICIAL_DIR")
-        if not official:
-            self.skipTest("Set O2_OFFICIAL_DIR to check iteration artifacts")
-        self.official = Path(official).resolve()
+        self.official = resolve_official_dir(os.environ.get("O2_OFFICIAL_DIR"))
         self.protocol = Protocol(self.official)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

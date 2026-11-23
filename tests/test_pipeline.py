@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 
 
+from src.protocol import resolve_official_dir
+
 PROJECT = Path(__file__).resolve().parents[1]
 FIXTURES = PROJECT / "tests" / "fixtures" / "contracts"
 
@@ -29,10 +31,7 @@ def write_jsonl(path, rows):
 class PipelineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        official_dir = os.environ.get("O2_OFFICIAL_DIR")
-        if not official_dir:
-            raise RuntimeError("Set O2_OFFICIAL_DIR to the extracted official package")
-        cls.official_dir = Path(official_dir).expanduser().resolve()
+        cls.official_dir = resolve_official_dir(os.environ.get("O2_OFFICIAL_DIR"))
         cls.r014_cases = json.loads(
             (FIXTURES / "r014" / "cases.json").read_text(encoding="utf-8")
         )

@@ -18,10 +18,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 class BatchBuildTests(unittest.TestCase):
     def setUp(self):
-        official = os.environ.get("O2_OFFICIAL_DIR")
-        if not official:
-            self.skipTest("Set O2_OFFICIAL_DIR to test exported artifacts")
-        self.protocol = Protocol(Path(official))
+        self.protocol = Protocol(os.environ.get("O2_OFFICIAL_DIR"))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()

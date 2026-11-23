@@ -161,10 +161,7 @@ class R014ContractTests(unittest.TestCase):
         ocr.assert_called_once_with(self.png)
 
     def test_audit_pipeline_with_official_protocol_if_available(self):
-        official_dir = os.getenv("O2_OFFICIAL_DIR")
-        if not official_dir:
-            self.skipTest("The optional CLI protocol test needs O2_OFFICIAL_DIR")
-        protocol = Protocol(Path(official_dir).expanduser().resolve())
+        protocol = Protocol(os.getenv("O2_OFFICIAL_DIR"))
         pipeline = AuditPipeline(protocol, PROJECT)
         artifact = {
             "artifact_version": "synthetic_contract_test",

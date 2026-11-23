@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from src.evaluation import _run
+from src.protocol import resolve_official_dir
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -38,10 +39,7 @@ class PluginRunnerTests(unittest.TestCase):
 
 class EvaluationTests(unittest.TestCase):
     def setUp(self):
-        official = os.environ.get("O2_OFFICIAL_DIR")
-        if not official:
-            self.skipTest("Set O2_OFFICIAL_DIR to run the official metric")
-        self.official = Path(official).resolve()
+        self.official = resolve_official_dir(os.environ.get("O2_OFFICIAL_DIR"))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -166,6 +164,8 @@ class EvaluationTests(unittest.TestCase):
 
     def test_official_all_ambiguous_vector(self):
         public = self.official / "03_公开开发集"
+        if not public.is_dir():
+            self.skipTest("Set O2_OFFICIAL_DIR to run the public dev-set vector")
         self.paths[0] = public / "inputs/audit_inputs.jsonl"
         self.paths[2] = public / "references/audit_gold.jsonl"
         rows = [json.loads(line) for line in (public / "reference_predictions.jsonl").read_text(encoding="utf-8").splitlines()]
