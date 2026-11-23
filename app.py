@@ -14,6 +14,7 @@ from src.batch import batch_build, batch_status
 from src.evaluation import DEFAULT_PLUGINS, evaluate_command
 from src.iteration import iterate
 from src.pipeline import AuditPipeline
+from src.product import serve_command
 from src.protocol import Protocol
 from src.versions import resolve_artifacts, version_command
 
@@ -169,9 +170,16 @@ def main():
     status.add_argument("--store", type=Path, required=True)
     status.add_argument("--batch-id", required=True)
     status.add_argument("--status", choices=("pending", "running", "completed", "error"))
+    serve = commands.add_parser("serve", help="Start the local offline product Web UI and REST API")
+    serve.add_argument("--workspace", type=Path, default=Path("runs/product-ui"))
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--plugin-dir", type=Path, default=DEFAULT_PLUGINS)
     args = parser.parse_args()
 
     try:
+        if args.command == "serve":
+            return serve_command(args)
         protocol = Protocol(args.official_dir)
         if args.command == "batch-build":
             if args.limit is not None and args.limit < 1:
