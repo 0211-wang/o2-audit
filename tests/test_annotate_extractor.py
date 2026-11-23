@@ -113,9 +113,49 @@ class AnnotateExtractorTests(unittest.TestCase):
         self.assertEqual(row["bbox"], [0.0, 0.0, 1.0, 1.0])
 
     def test_unreadable_for_undecodable_material(self):
-        row = self.run_annotate("提取指定材料中的型号完整文本行。", image=b"not-an-image")
+        # 读图/解码故障是执行故障：直接抛错，不得伪造 unreadable 代替
+        with self.assertRaises(RuntimeError):
+            self.run_annotate("提取指定材料中的型号完整文本行。", image=b"not-an-image")
+
+    def test_unreadable_material_failure_raises(self):
+        # read_material 抛异常 = 执行故障 → 直接抛出（trace 记录），不返回答案
+        with self.assertRaises(RuntimeError):
+            annotate(
+                deepcopy(context()), target("提取指定材料中的型号完整文本行。"),
+                Mock(side_effect=OSError("disk error")), ocr=Mock(return_value=([], None)),
+            )
+
+    def test_missing_material_id_raises(self):
+        bad_target = target("提取指定材料中的型号完整文本行。")
+        bad_target.pop("material_id")
+        with self.assertRaises(RuntimeError):
+            annotate(deepcopy(context()), bad_target, Mock(return_value=PNG_BYTES),
+                     ocr=Mock(return_value=([], None)))
+
+    def test_occluded_head_localizes_field_head_region(self):
+        # 遮挡图：OCR 只有 "型号：" 头行，无遮挡块可合并 → 几何估计遮挡区域
+        lines = [line("型号：", box=((0.1167, 0.1898), (0.1812, 0.1898), (0.1812, 0.2222), (0.1167, 0.2222)))]
+        row = self.run_annotate("提取指定材料中的型号完整文本行，包含字段名。不可读时value=null，框选该行或其遮挡区域。", lines=lines)
         self.assertEqual(row["status"], "unreadable")
         self.assertIsNone(row["value"])
+        # bbox 不再是整页：右扩 2×行高、上下各扩 0.25×行高
+        h = 0.2222 - 0.1898
+        expected = [0.1167, 0.1898 - 0.25 * h, 0.1812 + 2.0 * h, 0.2222 + 0.25 * h]
+        for got, want in zip(row["bbox"], expected):
+            self.assertAlmostEqual(got, want, places=4)
+
+    def test_occluded_head_merges_adjacent_blank_blocks(self):
+        # OCR 若检出紧挨头行右侧的空白块（遮挡框/边框），直接合并其几何
+        head = line("型号：", box=((0.1167, 0.1898), (0.1812, 0.1898), (0.1812, 0.2222), (0.1167, 0.2222)))
+        block = line("", box=((0.1812, 0.1824), (0.2424, 0.1824), (0.2424, 0.2287), (0.1812, 0.2287)))
+        row = self.run_annotate("提取指定材料中的型号完整文本行，包含字段名。", lines=[head, block])
+        self.assertEqual(row["status"], "unreadable")
+        self.assertIsNone(row["value"])
+        merged = row["bbox"]
+        self.assertAlmostEqual(merged[0], 0.1167, places=4)
+        self.assertAlmostEqual(merged[2], 0.2424, places=4)
+        self.assertAlmostEqual(merged[1], 0.1824, places=4)
+        self.assertAlmostEqual(merged[3], 0.2287, places=4)
 
     def test_unreadable_when_instruction_names_no_field(self):
         row = self.run_annotate("描述这张图片的整体内容。")

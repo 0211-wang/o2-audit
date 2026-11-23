@@ -113,7 +113,38 @@ _CARRIER_WEAK_TAG = ("标签", "贴纸", "标贴")
 _CARRIER_OUTER = ("外包装", "外箱", "纸箱", "包装盒", "包装袋", "彩盒")
 _LINK_KW = ("连接线", "连接件", "绳", "钉", "扣", "胶", "绑", "系", "固定", "连接")
 
+# Geometric override for the carrier verdict: when the photo only carries an
+# outer-package keyword (e.g. a bare "外包装" corner label on an otherwise
+# empty package frame) while every field line sits outside that keyword's
+# neighbourhood, the label is on a separate tag, not on the package surface
+# (C's M3 公开集 90mm 附签 3.1 case: no 附签/吊牌 text anywhere, but the
+# fields sit in an independent frame on the right of the package frame).
+_CARRIER_REGION_MARGIN = 0.15  # normalized slack around the keyword line
+
 _MAX_DATE_GAP = 24  # characters allowed between keyword and its date value
+
+
+def _is_field_line(text: str) -> bool:
+    return any(p.search(text) for _, p in _FIELD_PATTERNS) or _MATERIAL_NUMBER.search(text)
+
+
+def _fields_near(observations, anchor_box) -> bool:
+    """True when at least one locatable field line falls within the carrier
+    keyword's neighbourhood (label printed on that surface). Without any
+    locatable field line the geometric test is inconclusive → keep the
+    keyword verdict (True)."""
+    if anchor_box is None:
+        return True
+    ax1, ay1, ax2, ay2 = anchor_box
+    seen = False
+    for text, bbox, _ in observations:
+        if bbox is None or not _is_field_line(text):
+            continue
+        seen = True
+        if (bbox[0] <= ax2 + _CARRIER_REGION_MARGIN and bbox[2] >= ax1 - _CARRIER_REGION_MARGIN
+                and bbox[1] <= ay2 + _CARRIER_REGION_MARGIN and bbox[3] >= ay1 - _CARRIER_REGION_MARGIN):
+            return True
+    return not seen
 
 
 def _normalize_date(value: str) -> str:
@@ -211,9 +242,13 @@ def _carrier_value(observations, role: str) -> tuple[Optional[str], Optional[int
        photo visibly shows an attached tag — direct evidence beats the
        "外包装" wording that may simply name the packaging (错例 1: 90mm
        附签图里出现"外包装"字样不得把载体带偏成 outer_package);
-    3. ``package_photos`` role: the shot is the package surface
+    3. field geometry (any role): an "外包装" keyword whose neighbourhood
+       contains no field line while all fields sit elsewhere — the label is
+       on an independent tag, connected to the package (M3 公开集 90mm
+       附签 3.1);
+    4. ``package_photos`` role: the shot is the package surface
        (outer_package);
-    4. for materials without a known role: outer keywords then weak tag
+    5. for materials without a known role: outer keywords then weak tag
        keywords, else unknown (a VLM pass can later replace this fallback).
     """
     if role == "tag_photos":
@@ -228,6 +263,14 @@ def _carrier_value(observations, role: str) -> tuple[Optional[str], Optional[int
             outer = index
     if strong is not None:
         return "attached_tag", strong
+    if outer is not None and not _fields_near(observations, observations[outer][1]):
+        # 外包装 keyword present, but every locatable field line sits outside
+        # the keyword's neighbourhood — the label is on an independent tag
+        # (M3 公开集 90mm 附签 3.1: bare 外包装 corner text on an empty
+        # package frame + a separate label frame; role alone must not force
+        # outer_package — same principle as 错例 1, geometric evidence beats
+        # wording).
+        return "attached_tag", outer
     if role == "package_photos":
         return "outer_package", None
     if outer is not None:
@@ -561,9 +604,28 @@ def apply_fields(result: dict, photo: dict, observations: list[tuple]) -> None:
             if any(kw in text for kw in _LINK_KW):
                 link_hit = index
                 break
+        outer_line = next(
+            (i for i, (text, _, _) in enumerate(observations)
+             if any(kw in text for kw in _CARRIER_OUTER)),
+            None,
+        )
         if link_hit is not None:
             text, bbox, confidence = observations[link_hit]
             eid = make_evidence(text, bbox, confidence, "连接件可见行")
+            link_status, link_eid = "observed", eid
+            facts.append({
+                "key": "tag_link_visible", "status": _OBSERVED, "value": "true",
+                "object_id": carrier_id, "evidence_refs": [eid],
+            })
+        elif (
+            outer_line is not None
+            and not _fields_near(observations, observations[outer_line][1])
+        ):
+            # 附签与包装同框（M3 公开集 pass 例）：字段几何已证明标签不在
+            # 外包装上（carrier 因此翻成 attached_tag），而同一张照片又拍
+            # 到外包装框——包装与附签同框，连接关系直接可见，无需"连接"字样。
+            text, bbox, confidence = observations[outer_line]
+            eid = make_evidence(text, bbox, confidence, "附签与包装同框行")
             link_status, link_eid = "observed", eid
             facts.append({
                 "key": "tag_link_visible", "status": _OBSERVED, "value": "true",

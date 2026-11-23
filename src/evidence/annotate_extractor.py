@@ -20,9 +20,13 @@ value=null，框选该行或其遮挡区域。". Conventions honoured here:
   the line bbox are still returned); "unreadable" (value JSON null) when the
   field is absent, the material cannot be decoded, or the request names no
   known field. We never fabricate an answer.
-- ``bbox``: the matched line's normalized bbox; for unreadable targets the
-  whole page [0, 0, 1, 1] is the honest "cannot localize" region
-  (bbox_ok requires x1<x2 and y1<y2).
+- ``bbox``: the matched line's normalized bbox. For occluded targets (field
+  head readable, value covered) the bbox localizes the head line plus its
+  occluded region — adjacent blank OCR blocks merged verbatim when detected,
+  else a deterministic geometric estimate; for targets with no readable
+  field at all the whole page [0, 0, 1, 1] is the honest "cannot localize"
+  region (bbox_ok requires x1<x2 and y1<y2). Read/decode failures raise:
+  协议「不得伪造 unreadable 代替执行故障」.
 
 Wire it in through config.json before ``build``:
 ``"annotator": "src.evidence.annotate_extractor:annotate"``
@@ -36,6 +40,8 @@ from .ocr_extractor import _get_ocr, _line_observations
 from .ocr_fields import (
     _COMPAT_MODEL,
     _COVERED_MODEL,
+    _FIELD_HEADS,
+    _MATERIAL_HEAD,
     _MATERIAL_NUMBER,
     _MODEL,
     _OLD_MODEL,
@@ -49,6 +55,69 @@ _WHOLE_PAGE = [0.0, 0.0, 1.0, 1.0]
 # annotation adapter alone translates a readable-but-illegal number into
 # "invalid_value" (标注任务与样例.md §7).
 _LEGAL_MATERIAL_NUMBER = re.compile(r"QLAB-\d{6}")
+
+# Field-head vocabulary (keyword without a readable value — e.g. "型号：" with
+# the value occluded). Same names as the full-value patterns.
+_HEAD_BY_NAME = dict(_FIELD_HEADS) | {"material_number": _MATERIAL_HEAD}
+
+# Occluded-region geometry (M3 public-annotation-2): when only the field head
+# is readable, the occlusion starts right of the head text. If OCR detected
+# adjacent blank blocks they are merged verbatim; otherwise the occluded area
+# is estimated from the head line itself: extend right by two line heights,
+# pad y by a quarter height each side — the honest "cannot read the value but
+# the field is here" region (value stays null, 协议：不猜测被遮挡的内容).
+_OCCLUSION_RIGHT_XH = 2.0
+_OCCLUSION_Y_PAD = 0.25
+
+
+def _blankish(text: str) -> bool:
+    """A detection without CJK/latin/digit content — frame or occlusion block."""
+    return not re.search(r"[\u4e00-\u9fff0-9A-Za-z]", text or "")
+
+
+# OCR sometimes inserts a spurious space before the field colon ("型号 :X" for
+# a label printed as "型号：X" — see M3 public-annotation-1). The scorer's
+# NFKC+strip keeps internal spaces exact, so the artifact must be cleaned at
+# the source; the surrounding facts keep the raw text (A's model comparison
+# already ignores spaces per 规则总则).
+_SPURIOUS_SPACE = re.compile(r"\s+([:：])")
+
+
+def _clean_value(text: str) -> str:
+    return unicodedata.normalize("NFKC", _SPURIOUS_SPACE.sub(r"\1", text)).strip()
+
+
+def _occluded_bbox(head_bbox, observations):
+    """Union the head line with adjacent blank blocks to its right; fall back
+    to a deterministic geometric estimate of the occluded region."""
+    merged = list(head_bbox)
+    blanks = sorted(
+        (bbox for text, bbox, _ in observations
+         if bbox is not None and _blankish(text)),
+        key=lambda b: b[0],
+    )
+    absorbed = False
+    for box in blanks:
+        y_overlap = min(merged[3], box[3]) - max(merged[1], box[1])
+        if y_overlap <= 0:
+            continue
+        gap = box[0] - merged[2]
+        if -0.01 <= gap <= 0.05:
+            merged = [
+                min(merged[0], box[0]), min(merged[1], box[1]),
+                max(merged[2], box[2]), max(merged[3], box[3]),
+            ]
+            absorbed = True
+    if not absorbed:
+        height = max(head_bbox[3] - head_bbox[1], 1e-6)
+        pad = height * _OCCLUSION_Y_PAD
+        merged = [
+            head_bbox[0],
+            max(0.0, head_bbox[1] - pad),
+            min(1.0, head_bbox[2] + _OCCLUSION_RIGHT_XH * height),
+            min(1.0, head_bbox[3] + pad),
+        ]
+    return merged
 
 
 def _wanted_fields(instruction: str) -> list[tuple[str, re.Pattern]]:
@@ -82,19 +151,21 @@ def annotate(context: dict, target: dict, read_material, *, ocr=None) -> dict:
 
     try:
         image_bytes = read_material(target["material_id"])
-    except (KeyError, TypeError):
-        return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}
-    except Exception:
-        # annotator-level failures are traced by the pipeline; an unreadable
-        # target is the honest answer for a material we cannot even open
-        return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}
+    except KeyError as exc:
+        # missing material_id is a target-contract defect, not an unreadable
+        # target (协议：不得伪造 unreadable 代替执行故障)
+        raise RuntimeError(f"annotation target has no resolvable material_id: {exc}") from exc
+    except Exception as exc:
+        # read failures are execution faults: the pipeline records them in the
+        # trace; faking "unreadable" would misreport them as target answers
+        raise RuntimeError(f"material read failed: {exc}") from exc
     if not isinstance(image_bytes, bytes):
-        return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}
+        raise RuntimeError("read_material returned a non-bytes payload")
 
     size = get_image_size(image_bytes)
     if size is None:
-        # undecodable / PDF page: the target line genuinely cannot be read
-        return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}
+        # undecodable / PDF page: an execution fault — never fake unreadable
+        raise RuntimeError("material image cannot be decoded")
 
     if ocr is None:
         ocr = _get_ocr()  # ImportError propagates: never fake an answer
@@ -120,8 +191,26 @@ def annotate(context: dict, target: dict, read_material, *, ocr=None) -> dict:
                 if _LEGAL_MATERIAL_NUMBER.fullmatch(normalized) is None:
                     status = "invalid_value"
             return {
-                "value": unicodedata.normalize("NFKC", text).strip(),
+                "value": _clean_value(text),
                 "status": status,
                 "bbox": bbox if bbox is not None else _WHOLE_PAGE,
+            }
+
+    # ---- head-only fallback: the field keyword IS readable but its value is
+    # occluded/missing (e.g. "型号：" with the value covered). The target is
+    # present, so status stays "unreadable" with value=null — but the bbox
+    # localizes the field head plus its occluded region (标注任务与样例.md:
+    # "框选该行或其遮挡区域"), not the whole page.
+    for name, _ in wanted:
+        head = _HEAD_BY_NAME.get(name)
+        if head is None:
+            continue
+        for text, bbox, confidence in observations:
+            if bbox is None or head.search(text) is None:
+                continue
+            return {
+                "value": None,
+                "status": "unreadable",
+                "bbox": _occluded_bbox(bbox, observations),
             }
     return {"value": None, "status": "unreadable", "bbox": _WHOLE_PAGE}

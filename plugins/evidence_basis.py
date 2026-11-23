@@ -13,14 +13,22 @@ prediction, independent of whether the verdict itself is correct:
   (unknown material/page, blank fact, invalid bbox, duplicates, ...);
 - ``unknown_audit_unit`` — output row without a matching scheduled input.
 
+Content verification (L-FUNC-10/12) runs beside the reference checks and is
+reported separately (``"kind": "content"`` diagnostics): a fact that merely
+asserts the file exists, or one that contradicts the verdict, does not make
+a row ``grounded`` — 存在 ≠ 支持.
+
 The reference answers are intentionally not consulted: grounding is a
 protocol property of the prediction itself.
 
-Metrics: ``checked`` (outputs graded), ``grounded`` (no violations),
-``grounding_rate`` (grounded / checked, null when nothing was checked).
+Metrics: ``checked`` (outputs graded), ``grounded`` (reference AND content
+checks pass; counted per checked row so unknown units can never drag it
+negative), ``grounding_rate`` (grounded / checked, null when nothing was
+checked), ``content_supported`` (rows passing the content check).
 """
 
 import json
+import re
 
 nonempty = lambda value, maxlen=16384: (
     isinstance(value, str) and bool(value.strip()) and len(value) <= maxlen
@@ -122,6 +130,48 @@ def _evidence_issues(row, task):
     return codes
 
 
+# Content-support vocabulary (deterministic proxy for L-FUNC-10/12).
+_EXISTENCE_FACT = re.compile(r"^(?:文件|材料|档案|资料|图片|照片)")
+_VIOLATION_MARKERS = (
+    "不符合", "不一致", "缺失", "无效", "无法核验", "无法判断",
+    "无法读", "未读出", "超出", "违规", "未提交", "不得",
+)
+_COMPLIANCE_MARKERS = ("符合", "一致", "满足", "通过", "正常", "合规")
+
+
+def _content_issues(row, task):
+    """Content-support codes (L-FUNC-10/12): does the cited content actually
+    support the conclusion? Kept strictly separate from the reference checks
+    in ``_evidence_issues`` (引用核验 ≠ 内容核验): an existing material/page
+    is necessary but never sufficient for ``grounded``."""
+    codes = []
+    if row.get("execution_status") != "completed":
+        return codes
+    evidence = row.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return codes
+    label = row.get("label")
+    facts = [
+        entry["fact"] for entry in evidence
+        if isinstance(entry, dict) and isinstance(entry.get("fact"), str) and entry["fact"].strip()
+    ]
+    if not facts:
+        return codes
+    # L-FUNC-12: a fact that only asserts the file exists supports nothing.
+    if all(_EXISTENCE_FACT.match(fact) and len(fact) <= 16 for fact in facts):
+        codes.append("evidence_fact_only_existence")
+    # L-FUNC-12: facts that contradict the verdict cannot ground it.
+    if label == "pass" and all(
+        any(marker in fact for marker in _VIOLATION_MARKERS) for fact in facts
+    ):
+        codes.append("evidence_fact_contradicts_conclusion")
+    if label == "reject" and all(
+        any(marker in fact for marker in _COMPLIANCE_MARKERS) for fact in facts
+    ):
+        codes.append("evidence_fact_contradicts_conclusion")
+    return codes
+
+
 def evaluate(inputs, outputs, references, context):
     tasks = {}
     for task in inputs:
@@ -129,6 +179,8 @@ def evaluate(inputs, outputs, references, context):
             tasks[task["audit_unit_id"]] = task
     diagnostics = []
     checked = 0
+    grounded = 0
+    content_unsupported = 0
     for row in outputs:
         if not isinstance(row, dict):
             diagnostics.append({"code": "prediction_not_object"})
@@ -136,21 +188,30 @@ def evaluate(inputs, outputs, references, context):
         unit_id = row.get("audit_unit_id")
         task = tasks.get(unit_id) if isinstance(unit_id, str) else None
         if task is None:
+            # unknown units are outside ``checked``: they must never drag the
+            # grounded count below zero (M3 fix — grounded is counted per
+            # checked row, not by subtracting the whole diagnostics list)
             diagnostics.append({"audit_unit_id": unit_id, "codes": ["unknown_audit_unit"]})
             continue
         checked += 1
         codes = _evidence_issues(row, task)
+        content_codes = _content_issues(row, task)
         if codes:
-            diagnostics.append({"audit_unit_id": unit_id, "codes": codes})
-    grounded = checked - len(diagnostics)
+            diagnostics.append({"kind": "reference", "audit_unit_id": unit_id, "codes": codes})
+        if content_codes:
+            content_unsupported += 1
+            diagnostics.append({"kind": "content", "audit_unit_id": unit_id, "codes": content_codes})
+        if not codes and not content_codes:
+            grounded += 1
     return {
         "plugin_id": "evidence_basis",
-        "plugin_version": "1.0.0",
+        "plugin_version": "1.1.0",
         "input_schema_version": "1.3.1",
         "metrics": {
             "checked": checked,
             "grounded": grounded,
             "grounding_rate": (grounded / checked) if checked else None,
+            "content_supported": checked - content_unsupported,
         },
         "diagnostics": diagnostics,
         "errors": [],
