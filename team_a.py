@@ -5,7 +5,7 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Implemented rules: B001 (3.0 / 3.1), R001–R018, R037–R054 (3.0). Every other
+Implemented rules: B001 (3.0 / 3.1), R001–R024, R037–R054 (3.0). Every other
 rule returns a *legal* ``execution_status=error`` result instead of a guessed
 verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
@@ -42,6 +42,15 @@ R049–R054 (F09 跨材料关系核验) 按侧取数：包装侧只读 ``package
 只有缺一方或读不清时才 ambiguous。R050（组件表）与 R052（型号—规格表）暂时没有
 类型化键，先按“组件 → 型号”“型号 → 规格”的行文本解析；矩阵式组件表如果只输出
 行列标签、配对被黑点遮挡，则判 ambiguous 而不是猜一个排列。
+
+R019–R024 (F04 标签位置与载体) 判的是“字段印在哪里”，因此只读三样东西：材料
+上下文（``material_context`` 的 ``face_id`` / ``is_standard_front_view``）、材料
+角色、证据框的归一化坐标（``bbox``）。R021“同一张标签”先用对象层（``object_id``
+-> ``objects[].kind``）再退回 B 的 ``same_label`` 事实，两者都没有时判 ambiguous：
+公开集的标签边界不在证据里，仅凭两个字段框的坐标无法区分“同一张标签”和“两张
+相邻标签”。R022 的 80 mm 门槛只读申报尺寸，不从照片估计；R023 的开封切线只读
+任务元数据（``opening_cut_lines`` / ``opening_edges``），切线穿过字段框判 reject，
+穿过空白边缘可以接受。
 """
 
 from __future__ import annotations
@@ -3856,6 +3865,486 @@ def _judge_r054(context, view, evidence_index, artifact):
     )
 
 
+# ---------------------------------------------------------------------------
+# F04 标签位置与载体（R019–R024）
+#
+# 这一族判的是“字段印在哪里”：材料属于哪个检查面（material_context.face_id）、
+# 属于哪类材料（role）、字段框的归一化坐标（evidence.bbox），以及任务标明的
+# 开封切线（metadata.opening_cut_lines / opening_edges）。
+# 三个约定：
+#   * 位置类结论只从证据里已有的坐标与材料上下文推导，不从图片内容猜比例；
+#   * 任务没给的前提分别处理：正面视图未提交、尺寸缺失、切线缺失、练习场景缺失
+#     按 ambiguous 或 not_applicable 处理，规则原文写明的那一种照原文；
+#   * “同一张标签”先用对象层（facts[].object_id -> objects[].kind），没有对象层
+#     再退回 B 的 same_label 关系事实，两者都没有才 ambiguous。
+# ---------------------------------------------------------------------------
+
+_MAIN_MODEL_LABELS = ("型号", "主型号", "产品型号", "Model")
+_SERIAL_LABELS = ("序列号", "序列码", "序列编号", "SN", "S/N", "Serial")
+_PRACTICE_MARK_WORDS = ("练习", "PRACTICE", "Practice")
+_FACE_CN = {
+    "front": "正面",
+    "back": "背面",
+    "left": "左侧",
+    "right": "右侧",
+    "side": "侧面",
+    "top": "顶面",
+    "bottom": "底面",
+}
+_CARRIER_TAG_WORDS = ("附签", "吊牌", "挂签", "挂牌", "attached_tag", "tag")
+_CARRIER_OUTER_WORDS = ("外包装", "外箱", "包装盒", "包装袋", "outer_package", "outer", "package")
+
+
+def _refs_materials(evidence_index, refs):
+    """Evidence refs -> the materials they came from, in first-seen order."""
+    found = []
+    for ref in refs:
+        item = evidence_index.get(ref)
+        if isinstance(item, dict):
+            material_id = item.get("material_id")
+            if isinstance(material_id, str) and material_id and material_id not in found:
+                found.append(material_id)
+    return found
+
+
+def _material_roles_of(context, material_ids):
+    role_map = _role_map(context)
+    return {role_map[material_id] for material_id in material_ids if material_id in role_map}
+
+
+def _bbox_tuple(value):
+    """Normalized ``[x0, y0, x1, y1]`` -> ``(x0, y0, x1, y1)`` with sorted corners."""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(item) for item in value)
+    except (TypeError, ValueError):
+        return None
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _bbox_of(evidence_index, evidence_id):
+    item = evidence_index.get(evidence_id)
+    if not isinstance(item, dict):
+        return None
+    return _bbox_tuple(item.get("bbox"))
+
+
+def _field_boxes(view, evidence_index, keys, labels):
+    """Read a field and pair every observed value with the bboxes behind it."""
+    field = _field(view, evidence_index, keys, labels)
+    boxes = []
+    for ref in field["refs"]:
+        box = _bbox_of(evidence_index, ref)
+        if box is not None:
+            boxes.append((box, ref))
+    return field, boxes
+
+
+def _segment_hits_rect(rect, start, end):
+    """Liang–Barsky：线段与轴对齐矩形是否相交（含端点落在矩形内）。"""
+    x0, y0, x1, y1 = rect
+    dx = end[0] - start[0]
+    dy = end[1] - start[1]
+    low, high = 0.0, 1.0
+    for edge, offset in (
+        (-dx, start[0] - x0),
+        (dx, x1 - start[0]),
+        (-dy, start[1] - y0),
+        (dy, y1 - start[1]),
+    ):
+        if edge == 0:
+            if offset < 0:
+                return False
+            continue
+        ratio = offset / edge
+        if edge < 0:
+            low = max(low, ratio)
+        else:
+            high = min(high, ratio)
+        if low > high:
+            return False
+    return True
+
+
+def _point_tuple(value):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    try:
+        return (float(value[0]), float(value[1]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _cut_lines(context):
+    """Task-declared opening cut lines: ``[(material_id, start, end)]``."""
+    raw = _metadata(context, "opening_cut_lines", "opening_edges", "cut_lines")
+    lines = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        points = item.get("endpoints") or item.get("points")
+        start = end = None
+        if isinstance(points, (list, tuple)) and len(points) == 2:
+            start, end = points[0], points[1]
+        else:
+            start = item.get("start") or item.get("from") or item.get("p1")
+            end = item.get("end") or item.get("to") or item.get("p2")
+        first, second = _point_tuple(start), _point_tuple(end)
+        if first is None or second is None:
+            continue
+        material_id = item.get("material_id")
+        lines.append((material_id if isinstance(material_id, str) else None, first, second))
+    return lines
+
+
+def _carrier_value(view):
+    """B 的载体结论：``attached_tag`` / ``outer_package`` / ``conflict`` / ``None``."""
+    values = set()
+    for fact in view["facts"].get("carrier") or []:
+        if fact.get("status") != FACT_OBSERVED:
+            continue
+        text = normalize_text(fact.get("value")).lower()
+        if not text:
+            continue
+        if any(word in text for word in _CARRIER_TAG_WORDS):
+            values.add("attached_tag")
+        elif any(word in text for word in _CARRIER_OUTER_WORDS):
+            values.add("outer_package")
+    if values:
+        return values.pop() if len(values) == 1 else "conflict"
+    objects = view["objects"] or {}
+    for relation in view["relations"] or []:
+        if relation.get("kind") != "label_on_carrier":
+            continue
+        if relation.get("status") != "observed":
+            continue
+        kind = objects.get(relation.get("to_object_id"))
+        if kind == "tag":
+            values.add("attached_tag")
+        elif kind == "package":
+            values.add("outer_package")
+    if not values:
+        return None
+    return values.pop() if len(values) == 1 else "conflict"
+
+
+def _same_label_signal(view):
+    """对象层 / same_label 事实给出的“同标签”结论：True / False / None。"""
+    flags = []
+    for fact in view["facts"].get("same_label") or []:
+        if fact.get("status") != FACT_OBSERVED:
+            continue
+        flag = as_bool(fact.get("value"))
+        if flag is not None:
+            flags.append(flag)
+    if flags:
+        return all(flags)
+
+    objects = view["objects"] or {}
+    labels = {object_id for object_id, kind in objects.items() if kind in ("label", "tag")}
+    if not labels:
+        return None
+    model_objects = set()
+    number_objects = set()
+    for fact in view["facts"].get("model") or []:
+        if fact.get("status") == FACT_OBSERVED and fact.get("object_id") in labels:
+            model_objects.add(fact["object_id"])
+    for fact in view["facts"].get("material_number") or []:
+        if fact.get("status") == FACT_OBSERVED and fact.get("object_id") in labels:
+            number_objects.add(fact["object_id"])
+    if model_objects and number_objects:
+        return bool(model_objects & number_objects)
+    return None
+
+
+def _front_materials(context):
+    """Materials whose declared face is the front view (any role)."""
+    return [
+        item["material_id"]
+        for item in (context.get("materials") or [])
+        if isinstance(item, dict) and isinstance(item.get("material_id"), str)
+        and _face_of(context, item["material_id"]) == "front"
+    ]
+
+
+def _judge_r019(context, view, evidence_index, artifact):
+    """R019：主型号标签须位于任务指定的包装正面。"""
+    field = _field(view, evidence_index, ("model", "main_model"), _MAIN_MODEL_LABELS)
+    refs = field["refs"]
+    package_front = [
+        item["material_id"]
+        for item in _package_materials(context)
+        if _face_of(context, item["material_id"]) == "front"
+    ]
+    if not package_front:
+        return _decision(
+            "ambiguous", "applicable", "front_view_missing",
+            "没有提交包装正面视图，无法确认主型号标签的位置；规则明确正面视图未提交按证据不足处理。",
+            refs,
+        )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "model_unreadable",
+            "主型号不可读，无法确认它印在包装的哪一面。", refs,
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "model_unknown",
+            "没有读到主型号，无法确认主型号标签的位置。", refs,
+        )
+    faces = {
+        _face_of(context, material_id)
+        for material_id in _refs_materials(evidence_index, refs)
+    } - {None, ""}
+    if not faces:
+        return _decision(
+            "ambiguous", "applicable", "face_unknown",
+            "读到主型号，但所在材料没有标注检查面，无法确认是否位于包装正面。", refs,
+        )
+    if "front" in faces:
+        return _decision(
+            "pass", "applicable", "model_on_front",
+            "主型号标签位于包装正面（{}）。".format("、".join(sorted(_FACE_CN.get(face, face) for face in faces))),
+            refs,
+        )
+    return _decision(
+        "reject", "applicable", "model_not_on_front",
+        "主型号只出现在{}，不在任务指定的包装正面。".format(
+            "、".join(sorted(_FACE_CN.get(face, face) for face in faces))
+        ),
+        refs,
+    )
+
+
+def _judge_r020(context, view, evidence_index, artifact):
+    """R020：序列号须直接标记或固定在商品本体上。"""
+    field = _field(view, evidence_index, ("serial_number", "serial_no", "serial"), _SERIAL_LABELS)
+    refs = field["refs"]
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "serial_number_unreadable",
+            "序列号不可读，无法确认它是否标在商品本体上。", refs,
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "serial_number_unknown",
+            "没有读到序列号，无法确认它是否标在商品本体上。", refs,
+        )
+    roles = _material_roles_of(context, _refs_materials(evidence_index, refs))
+    if "product_photos" in roles:
+        return _decision(
+            "pass", "applicable", "serial_on_product",
+            "序列号出现在商品本体材料上，符合“直接标记或固定在商品本体”。", refs,
+        )
+    removable = roles & {"package_photos", "tag_photos", "instruction_photos"}
+    if removable:
+        return _decision(
+            "reject", "applicable", "serial_on_packaging",
+            "序列号只出现在{}上，这些材料都可与商品本体分离，不满足规则。".format(
+                "、".join(sorted(removable))
+            ),
+            refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "serial_material_unknown",
+        "读到序列号，但无法确认它属于商品本体还是可分离的包装/说明纸。", refs,
+    )
+
+
+def _judge_r021(context, view, evidence_index, artifact):
+    """R021：“型号”和“材料编号”须位于同一张具有可辨认边界的标签中。"""
+    model = _field(view, evidence_index, ("model", "main_model"), _MAIN_MODEL_LABELS)
+    number = _field(view, evidence_index, ("material_number",), ("材料编号", "材料号", "编号"))
+    refs = model["refs"] + number["refs"]
+    if FACT_UNREADABLE in (model["status"], number["status"]):
+        return _decision(
+            "ambiguous", "applicable", "label_field_unreadable",
+            "标签上的型号或材料编号不可读，无法确认两个字段是否在同一张标签。", refs,
+        )
+    if model["status"] != FACT_OBSERVED and number["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "label_fields_unknown",
+            "没有同时读到型号与材料编号，无法确认它们是否在同一张标签。", refs,
+        )
+    if model["status"] != FACT_OBSERVED:
+        return _decision(
+            "reject", "applicable", "model_missing",
+            "读到材料编号但没有型号：标签须同时承载两个字段。", refs,
+        )
+    if number["status"] != FACT_OBSERVED:
+        return _decision(
+            "reject", "applicable", "material_number_missing",
+            "读到型号但没有材料编号：完整标签缺少材料编号，不满足“两个字段在同一标签”。", refs,
+        )
+    signal = _same_label_signal(view)
+    if signal is True:
+        return _decision(
+            "pass", "applicable", "same_label_confirmed",
+            "型号与材料编号位于同一张具有可辨认边界的标签中。", refs,
+        )
+    if signal is False:
+        return _decision(
+            "reject", "applicable", "fields_on_separate_labels",
+            "型号与材料编号分属不同标签，即使同框也不满足“同一张标签”。", refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "same_label_unknown",
+        "读到两个字段，但无法确认它们是否在同一张具有可辨认边界的标签中。", refs,
+    )
+
+
+def _judge_r022(context, view, evidence_index, artifact):
+    """R022：包装最长边 < 80 mm 时材料编号可在附签，否则须在外包装。"""
+    number = _field(view, evidence_index, ("material_number",), ("材料编号", "材料号", "编号"))
+    refs = number["refs"]
+    size = _number(_metadata(context, "package_longest_edge_mm"))
+    if size is None:
+        return _decision(
+            "ambiguous", "applicable", "package_size_unknown",
+            "任务没有给出 package_longest_edge_mm；规则要求尺寸缺失判 ambiguous，不从照片估计。",
+            refs,
+        )
+    if number["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "material_number_unreadable",
+            "材料编号不可读，无法确认它印在附签还是外包装上。", refs,
+        )
+    if number["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "material_number_unknown",
+            "没有读到材料编号，无法确认它的载体。", refs,
+        )
+    if size < 80:
+        return _decision(
+            "pass", "applicable", "tag_allowed",
+            "包装最长边 {:.0f} mm 小于 80 mm，材料编号可以位于固定附签。".format(size), refs,
+        )
+    carrier = _carrier_value(view)
+    if carrier == "outer_package":
+        return _decision(
+            "pass", "applicable", "outer_package_ok",
+            "包装最长边 {:.0f} mm 不小于 80 mm，材料编号位于外包装。".format(size), refs,
+        )
+    if carrier == "attached_tag":
+        return _decision(
+            "reject", "applicable", "tag_not_allowed",
+            "包装最长边 {:.0f} mm 不小于 80 mm，材料编号不得只出现在附签上。".format(size), refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "carrier_unknown",
+        "包装最长边 {:.0f} mm 不小于 80 mm，但无法确认材料编号在外包装还是附签上。".format(size),
+        refs,
+    )
+
+
+def _judge_r023(context, view, evidence_index, artifact):
+    """R023：承载型号与材料编号的标签不得被任务标明的开封切线穿过。"""
+    model, model_boxes = _field_boxes(
+        view, evidence_index, ("model", "main_model"), _MAIN_MODEL_LABELS,
+    )
+    number, number_boxes = _field_boxes(
+        view, evidence_index, ("material_number",), ("材料编号", "材料号", "编号"),
+    )
+    refs = model["refs"] + number["refs"]
+    if FACT_UNREADABLE in (model["status"], number["status"]):
+        return _decision(
+            "ambiguous", "applicable", "field_unreadable",
+            "型号或材料编号不可读，无法确认字段框是否被切线穿过。", refs,
+        )
+    if model["status"] != FACT_OBSERVED or number["status"] != FACT_OBSERVED:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "标签没有同时承载型号与材料编号，本条前提不成立，规则不施加约束。", refs,
+        )
+    boxes = model_boxes + number_boxes
+    if not boxes:
+        return _decision(
+            "ambiguous", "applicable", "field_bbox_unknown",
+            "读到两个字段，但证据没有给出字段框坐标，无法判断是否被切线穿过。", refs,
+        )
+    lines = _cut_lines(context)
+    if not lines:
+        return _decision(
+            "pass", "applicable", "no_cut_line",
+            "任务没有标明开封切线，没有字段被切线穿过。", refs,
+        )
+    hits = []
+    for box, ref in boxes:
+        material_id = (evidence_index.get(ref) or {}).get("material_id")
+        for line_material, start, end in lines:
+            if line_material and material_id and line_material != material_id:
+                continue
+            if _segment_hits_rect(box, start, end):
+                hits.append(ref)
+                break
+    if hits:
+        return _decision(
+            "reject", "applicable", "label_crosses_cut_line",
+            "标签上的型号或材料编号被任务标明的开封切线穿过，不满足“两字段都不得被切线穿过”。",
+            refs,
+        )
+    return _decision(
+        "pass", "applicable", "label_clear_of_cut_line",
+        "任务标明的开封切线没有穿过型号或材料编号字段框。", refs,
+    )
+
+
+def _judge_r024(context, view, evidence_index, artifact):
+    """R024：练习标志中心点须位于展示面上半区（中线允许）。"""
+    practice = as_bool(_metadata(context, "is_practice_box"))
+    if practice is None:
+        return _decision(
+            "ambiguous", "applicable", "practice_scenario_unknown",
+            "任务没有给出是否为练习盒，无法判断练习标志的位置要求是否适用。", [],
+        )
+    if practice is False:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "商品不是练习盒，练习标志的位置要求不成立，规则不施加约束。", [],
+        )
+    front = set(_front_materials(context))
+    if not front:
+        return _decision(
+            "ambiguous", "applicable", "front_view_missing",
+            "没有提交正面视图，无法判断练习标志在展示面中的位置。", [],
+        )
+    marks = []
+    for text, evidence_id, material_id in _text_lines(evidence_index):
+        if material_id not in front:
+            continue
+        if not any(word in text for word in _PRACTICE_MARK_WORDS):
+            continue
+        box = _bbox_of(evidence_index, evidence_id)
+        if box is not None:
+            marks.append((box, evidence_id))
+    if not marks:
+        return _decision(
+            "ambiguous", "applicable", "practice_mark_unknown",
+            "没有读到带坐标的练习标志，无法判断它是否位于展示面上半区。", [],
+        )
+    for _box, evidence_id in marks:
+        material_id = (evidence_index.get(evidence_id) or {}).get("material_id")
+        standard = _material_context(context, material_id).get("is_standard_front_view")
+        if standard is not True:
+            return _decision(
+                "ambiguous", "applicable", "non_standard_view",
+                "练习标志所在的视图不是任务标注的标准正视图，不足以判定比例。", [evidence_id],
+            )
+    box, evidence_id = min(marks, key=lambda item: (item[0][1] + item[0][3]) / 2)
+    center = (box[1] + box[3]) / 2
+    if center <= 0.5 + 1e-9:
+        return _decision(
+            "pass", "applicable", "mark_in_upper_half",
+            "练习标志中心点纵向位置 {:.3f}，位于展示面上半区（中线为 0.5）。".format(center),
+            [evidence_id],
+        )
+    return _decision(
+        "reject", "applicable", "mark_in_lower_half",
+        "练习标志中心点纵向位置 {:.3f}，落在展示面下半区。".format(center), [evidence_id],
+    )
+
+
 HANDLERS = {
     "R001": _judge_r001,
     "R002": _judge_r002,
@@ -3875,6 +4364,12 @@ HANDLERS = {
     "R016": _judge_r016,
     "R017": _judge_r017,
     "R018": _judge_r018,
+    "R019": _judge_r019,
+    "R020": _judge_r020,
+    "R021": _judge_r021,
+    "R022": _judge_r022,
+    "R023": _judge_r023,
+    "R024": _judge_r024,
     "R037": _judge_r037,
     "R038": _judge_r038,
     "R039": _judge_r039,
@@ -3916,6 +4411,12 @@ VERSION_SUPPORT = {
     "R016": ("3.0",),
     "R017": ("3.0",),
     "R018": ("3.0",),
+    "R019": ("3.0",),
+    "R020": ("3.0",),
+    "R021": ("3.0",),
+    "R022": ("3.0",),
+    "R023": ("3.0",),
+    "R024": ("3.0",),
     "R037": ("3.0",),
     "R038": ("3.0",),
     "R039": ("3.0",),

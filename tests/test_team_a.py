@@ -182,13 +182,13 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(result["unit_id"], "unit-1")
 
     def test_unimplemented_rule_fails_loudly(self):
-        # R019 lives in F04 and is not implemented yet; keep this probe on a rule
-        # that stays unimplemented so the loud-failure path keeps its coverage.
+        # R025 (F05 图形与视觉标记) is not implemented yet; keep this probe on a
+        # rule that stays unimplemented so the loud-failure path keeps its coverage.
         result = judge(
             "20240229-007",
-            context=make_context(rule_id="R019"),
+            context=make_context(rule_id="R025"),
             b_result=make_b_result(),
-            artifact=make_artifact(rule_id="R019"),
+            artifact=make_artifact(rule_id="R025"),
         )
         self.assertEqual(result["execution_status"], "error")
         self.assertEqual(result["error_code"], "rule_not_implemented")
