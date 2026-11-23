@@ -338,6 +338,7 @@ class VersionIsolationTests(unittest.TestCase):
         self.assertNotIn("verdict", result)
 
 
+@unittest.skipUnless(os.environ.get("O2_OFFICIAL_DIR"), "needs the official package")
 class R035PublicCaseTests(unittest.TestCase):
     """Gold regression for the public R035 units (DEV-40 ~ DEV-43)."""
 
@@ -375,7 +376,6 @@ class R035PublicCaseTests(unittest.TestCase):
         )
         return judge(context, evidence=evidence)
 
-    @unittest.skipUnless(os.environ.get("O2_OFFICIAL_DIR"), "needs the official package")
     def test_public_cases_match_gold(self):
         cases = [
             item for item in self.inputs
