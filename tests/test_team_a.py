@@ -182,11 +182,12 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(result["unit_id"], "unit-1")
 
     def test_unimplemented_rule_fails_loudly(self):
+        # 探针用永不存在的规则号，避免后续分支把探针规则实现掉之后这条用例失败。
         result = judge(
             "20240229-007",
-            context=make_context(rule_id="R007"),
+            context=make_context(rule_id="R999"),
             b_result=make_b_result(),
-            artifact=make_artifact(rule_id="R007"),
+            artifact=make_artifact(rule_id="R999"),
         )
         self.assertEqual(result["execution_status"], "error")
         self.assertEqual(result["error_code"], "rule_not_implemented")
