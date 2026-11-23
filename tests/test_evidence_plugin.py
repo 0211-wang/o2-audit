@@ -92,13 +92,45 @@ class EvidenceBasisPluginTests(unittest.TestCase):
         self.assertIsNone(report["metrics"]["grounding_rate"])
         self.assertEqual(report["diagnostics"][0]["codes"], ["unknown_audit_unit"])
         empty = self.evaluate([])
-        self.assertEqual(empty["metrics"], {"checked": 0, "grounded": 0, "grounding_rate": None})
+        self.assertEqual(empty["metrics"], {
+            "checked": 0, "grounded": 0, "grounding_rate": None, "content_supported": 0,
+        })
 
     def test_mixed_batch_rate(self):
         inputs = [task(unit_id="u1"), task(unit_id="u2")]
         outputs = [prediction(unit_id="u1"), prediction(unit_id="u2", evidence_rows=[])]
         report = evaluate(inputs, outputs, [], {"schema_version": "1.3.1", "purpose": "evaluation"})
         self.assertEqual(report["metrics"]["grounding_rate"], 0.5)
+
+    def test_unknown_units_never_drag_grounded_negative(self):
+        # M3 fix: grounded is counted per checked row, never checked - len(all)
+        inputs = [task(unit_id="u1")]
+        outputs = [prediction(unit_id="u1"), prediction(unit_id="ghost"),
+                   prediction(unit_id="ghost2"), prediction(unit_id="ghost3")]
+        report = evaluate(inputs, outputs, [], {"schema_version": "1.3.1", "purpose": "evaluation"})
+        self.assertEqual(report["metrics"]["checked"], 1)
+        self.assertEqual(report["metrics"]["grounded"], 1)
+
+    def test_pass_with_violation_facts_is_content_flagged(self):
+        rows = [prediction(label="pass", evidence_rows=[evidence(fact="材料编号不符合 QLAB- 加 6 位数字形式")])]
+        report = self.evaluate(rows)
+        self.assertEqual(report["metrics"]["grounded"], 0)
+        (item,) = [d for d in report["diagnostics"] if d.get("kind") == "content"]
+        self.assertIn("evidence_fact_contradicts_conclusion", item["codes"])
+
+    def test_reject_with_compliance_facts_is_content_flagged(self):
+        rows = [prediction(label="reject", evidence_rows=[evidence(fact="型号与申报一致，材料编号符合形式")])]
+        report = self.evaluate(rows)
+        self.assertEqual(report["metrics"]["grounded"], 0)
+        (item,) = [d for d in report["diagnostics"] if d.get("kind") == "content"]
+        self.assertIn("evidence_fact_contradicts_conclusion", item["codes"])
+
+    def test_existence_only_fact_is_content_flagged(self):
+        rows = [prediction(evidence_rows=[evidence(fact="材料存在")])]
+        report = self.evaluate(rows)
+        self.assertEqual(report["metrics"]["grounded"], 0)
+        (item,) = [d for d in report["diagnostics"] if d.get("kind") == "content"]
+        self.assertIn("evidence_fact_only_existence", item["codes"])
 
 
 if __name__ == "__main__":
