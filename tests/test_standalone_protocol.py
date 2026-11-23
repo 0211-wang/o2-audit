@@ -212,6 +212,23 @@ class StandaloneProtocolTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("build", completed.stdout)
 
+    def test_check_env_reports_core_and_61_handlers(self):
+        completed = subprocess.run(
+            [sys.executable, "-B", str(PROJECT / "tools" / "check_env.py")],
+            cwd=PROJECT,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["core"]["bundled_protocol_hash_ok"])
+        self.assertTrue(report["rules"]["all_61_handlers"])
+        self.assertEqual(report["rules"]["handler_count"], 61)
+        self.assertEqual(report["rules"]["sop_files"], 62)
+
 
 if __name__ == "__main__":
     unittest.main()

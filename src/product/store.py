@@ -1775,6 +1775,10 @@ class ProductStore:
             })
 
         rule_source = self._resolve_rule_source_for_run(run_row, task["rule_id"], task["rule_version"])
+        sop_doc = self._load_sop_doc(task["rule_id"], task["rule_version"])
+        if sop_doc is not None:
+            rule_source["sop_file"] = f"sop/{task['rule_id']}_{task['rule_version']}.json"
+            rule_source["sop_decision_order"] = (sop_doc.get("sop") or {}).get("decision_order", [])
         artifact_info = {
             "artifact_version": (pred or {}).get("artifact_version") or (trace or {}).get("artifact_version") or rule_source.get("artifact_version"),
             "artifact_sha256": (trace or {}).get("artifact_sha256") or rule_source.get("policy_sha256"),
@@ -1782,12 +1786,14 @@ class ProductStore:
             "trace_id": (pred or {}).get("trace_id"),
             "trace": trace,
         }
+        reason_code = (pred or {}).get("reason_code")
         verdict = {
             "label": (pred or {}).get("label"),
             "applicability": (pred or {}).get("applicability"),
             "execution_status": (pred or {}).get("execution_status") or (trace or {}).get("execution_status") or "missing",
-            "reason_code": (pred or {}).get("reason_code"),
+            "reason_code": reason_code,
             "reason": (pred or {}).get("reason"),
+            "sop_condition": self._lookup_sop_condition(task["rule_id"], task["rule_version"], reason_code),
             "error_code": (pred or {}).get("error_code"),
             "latency_ms": (pred or {}).get("latency_ms"),
         }
@@ -2208,3 +2214,183 @@ class ProductStore:
                 })
             return buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", f"{eval_id}_comparison.csv"
         raise ProductError(f"不支持的导出格式: {fmt}", code="invalid_export_format", target=eval_id)
+
+    # ------------------------------------------------------------------
+    # SOP Label Conditions & R001-R060 Construction Ledger (A-INCR-01)
+    # ------------------------------------------------------------------
+    def _load_sop_doc(self, rule_id: str, rule_version: str) -> dict | None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rule_id or "") or not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", rule_version or ""):
+            return None
+        sop_path = self.project_dir / "sop" / f"{rule_id}_{rule_version}.json"
+        if not sop_path.is_file():
+            return None
+        try:
+            return json.loads(sop_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _lookup_sop_condition(self, rule_id: str, rule_version: str, reason_code: str | None) -> dict | None:
+        if not isinstance(reason_code, str) or not reason_code.strip():
+            return None
+        doc = self._load_sop_doc(rule_id, rule_version)
+        if not doc:
+            return None
+        label_conditions = (doc.get("sop") or {}).get("label_conditions") or {}
+        for bucket in ("pass", "reject", "ambiguous"):
+            for entry in label_conditions.get(bucket) or []:
+                if isinstance(entry, dict) and entry.get("reason_code") == reason_code:
+                    return {
+                        "reason_code": reason_code,
+                        "bucket": bucket,
+                        "condition": entry.get("condition") or "",
+                        "verdicts": entry.get("verdicts") or [bucket],
+                        "sop_file": f"sop/{rule_id}_{rule_version}.json",
+                    }
+        return None
+
+    def _load_team_handlers(self) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+        team_a_path = self.project_dir / "team_a.py"
+        if not team_a_path.is_file():
+            return set(), {}
+        try:
+            if str(self.project_dir) not in sys.path:
+                sys.path.insert(0, str(self.project_dir))
+            import importlib
+            mod = importlib.import_module("team_a")
+            handlers = set(getattr(mod, "HANDLERS", {}).keys())
+            versions = {
+                k: tuple(v)
+                for k, v in getattr(mod, "VERSION_SUPPORT", {}).items()
+            }
+            return handlers, versions
+        except Exception:
+            return set(), {}
+
+    def get_coverage_ledger(self) -> dict:
+        handlers, version_support = self._load_team_handlers()
+        with self._connect() as conn:
+            imported_rows = {
+                r["rule_key"]: dict(r)
+                for r in conn.execute("SELECT rule_key, title, rule_family_id, rule_family, updated_at FROM rules").fetchall()
+            }
+            audit_runs = [
+                dict(r) for r in conn.execute("SELECT run_id, predictions_path FROM audit_runs ORDER BY created_at DESC").fetchall()
+            ]
+
+        built_by_key: dict[tuple[str, str], dict] = {}
+        builds_db = self.builds_dir / "builds.sqlite3"
+        if builds_db.is_file():
+            bconn = sqlite3.connect(builds_db, timeout=30)
+            bconn.row_factory = sqlite3.Row
+            try:
+                for row in bconn.execute(
+                    "SELECT job_id, rule_id, rule_version, status FROM jobs ORDER BY rowid DESC"
+                ).fetchall():
+                    key = (row["rule_id"], row["rule_version"])
+                    existing = built_by_key.get(key)
+                    if existing is None or (existing["status"] != "completed" and row["status"] == "completed"):
+                        built_by_key[key] = {
+                            "job_id": row["job_id"],
+                            "status": row["status"],
+                            "artifact_version": f"sha256-{row['job_id']}" if row["status"] == "completed" else None,
+                        }
+            finally:
+                bconn.close()
+
+        infer_stats: dict[tuple[str, str], dict] = {}
+        for run in audit_runs:
+            pred_path = Path(run["predictions_path"])
+            if not pred_path.is_file():
+                continue
+            try:
+                rows = self._helpers["read_rows"](pred_path, missing_ok=True)
+            except Exception:
+                continue
+            for pred in rows:
+                if not isinstance(pred, dict):
+                    continue
+                key = (pred.get("rule_id"), pred.get("rule_version"))
+                if not key[0] or not key[1]:
+                    continue
+                bucket = infer_stats.setdefault(key, {"units": 0, "completed": 0, "errors": 0})
+                bucket["units"] += 1
+                if pred.get("execution_status") == "completed":
+                    bucket["completed"] += 1
+                else:
+                    bucket["errors"] += 1
+
+        def build_entry(rule_id: str, rule_version: str, category: str) -> dict:
+            rule_key = f"{rule_id}@{rule_version}"
+            sop_file = self.project_dir / "sop" / f"{rule_id}_{rule_version}.json"
+            sop_ready = sop_file.is_file()
+            supported_versions = version_support.get(rule_id)
+            handler_ready = (rule_id in handlers) and (supported_versions is None or rule_version in supported_versions)
+            imp = imported_rows.get(rule_key)
+            built = built_by_key.get((rule_id, rule_version))
+            build_status = built["status"] if built else "not_built"
+            inf = infer_stats.get((rule_id, rule_version), {"units": 0, "completed": 0, "errors": 0})
+            if build_status == "completed" and inf["completed"] > 0 and inf["errors"] == 0:
+                overall = "verified"
+            elif build_status == "completed":
+                overall = "built"
+            elif handler_ready and imp is not None:
+                overall = "imported"
+            elif handler_ready:
+                overall = "handler_ready"
+            else:
+                overall = "not_started"
+            return {
+                "rule_key": rule_key,
+                "rule_id": rule_id,
+                "rule_version": rule_version,
+                "category": category,
+                "title": imp["title"] if imp else "",
+                "rule_family_id": imp["rule_family_id"] if imp else "",
+                "sop_ready": sop_ready,
+                "sop_file": f"sop/{rule_id}_{rule_version}.json" if sop_ready else None,
+                "handler_ready": handler_ready,
+                "imported": imp is not None,
+                "build_status": build_status,
+                "job_id": built["job_id"] if built else None,
+                "artifact_version": built["artifact_version"] if built else None,
+                "infer_units": inf["units"],
+                "infer_completed": inf["completed"],
+                "infer_errors": inf["errors"],
+                "status": overall,
+            }
+
+        base_rules = [build_entry("B001", "3.0", "base"), build_entry("B001", "3.1", "base")]
+        advanced_rules = [build_entry(f"R{i:03d}", "3.0", "advanced") for i in range(1, 61)]
+        summary = {
+            "total_base": len(base_rules),
+            "total_advanced": len(advanced_rules),
+            "sop_ready_count": sum(1 for r in advanced_rules if r["sop_ready"]),
+            "handler_ready_count": sum(1 for r in advanced_rules if r["handler_ready"]),
+            "imported_count": sum(1 for r in advanced_rules if r["imported"]),
+            "built_completed_count": sum(1 for r in advanced_rules if r["build_status"] == "completed"),
+            "inferred_completed_count": sum(1 for r in advanced_rules if r["infer_completed"] > 0),
+        }
+        return {
+            "summary": summary,
+            "base_rules": base_rules,
+            "advanced_rules": advanced_rules,
+        }
+
+    def export_coverage_ledger(self, *, fmt: str = "json") -> tuple[bytes, str, str]:
+        ledger = self.get_coverage_ledger()
+        if fmt == "json":
+            encoded = (json.dumps(ledger, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+            return encoded, "application/json; charset=utf-8", "o2_rule_ledger.json"
+        if fmt == "csv":
+            rows = ledger["base_rules"] + ledger["advanced_rules"]
+            buf = io.StringIO()
+            fields = [
+                "category", "rule_id", "rule_version", "status", "sop_ready", "handler_ready",
+                "imported", "build_status", "artifact_version", "infer_units", "infer_completed", "infer_errors",
+            ]
+            writer = csv.DictWriter(buf, fieldnames=fields)
+            writer.writeheader()
+            for r in rows:
+                writer.writerow({k: r.get(k) for k in fields})
+            return buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", "o2_rule_ledger.csv"
+        raise ProductError(f"不支持的台账导出格式: {fmt}", code="invalid_export_format", target="规则台账")

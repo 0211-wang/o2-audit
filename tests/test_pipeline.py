@@ -254,6 +254,84 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(prediction["execution_status"], "error")
         self.assertIsNone(prediction["label"])
 
+    def test_judge_evidence_items_strict_validation_and_trace(self):
+        from src.pipeline import StageError, _judge_evidence_items
+
+        material = self.r014_cases[0]["context"]["materials"][0]
+        context = self.r014_cases[0]["context"]
+        valid = [{
+            "material_id": material["material_id"],
+            "page_index": material["page_index"],
+            "fact": "圆标：闭合空心圆",
+            "bbox": [0.1, 0.2, 0.4, 0.5],
+        }]
+        accepted = _judge_evidence_items(context, valid, set())
+        self.assertEqual(accepted, valid)
+
+        # Reject boolean page_index even when True == 1
+        bad_page = [{**valid[0], "page_index": True}]
+        with self.assertRaises(StageError) as ctx_page:
+            _judge_evidence_items(context, bad_page, set())
+        self.assertEqual(ctx_page.exception.code, "judge_contract_invalid")
+        self.assertEqual(ctx_page.exception.detail, "evidence_items[0].page_index")
+
+        # Reject out-of-range or NaN bbox
+        for bad_box in ([0.5, 0.2, 0.4, 0.5], [0.0, 0.0, float("nan"), 0.5], [0.0, 0.0, 1.2, 0.5], [0.1, 0.2]):
+            with self.assertRaises(StageError) as ctx_box:
+                _judge_evidence_items(context, [{**valid[0], "bbox": bad_box}], set())
+            self.assertEqual(ctx_box.exception.code, "judge_contract_invalid")
+            self.assertEqual(ctx_box.exception.detail, "evidence_items[0].bbox")
+
+        # End-to-end: valid evidence_items merges into prediction.evidence and trace.judge_evidence_items
+        (self.workspace / "test_judge_ev_adapters.py").write_text(
+            textwrap.dedent(
+                """
+                def extract(context, read_material):
+                    m = context["materials"][0]
+                    read_material(m["material_id"])
+                    return dict(
+                        schema_version="team-0.2", unit_id=context["audit_unit_id"],
+                        execution_status="completed", facts=[], evidence=[],
+                        missing_materials=[], conflicts=[], warnings=[],
+                    )
+
+                def judge(context, b_result, artifact):
+                    m = context["materials"][0]
+                    return dict(
+                        schema_version="team-0.2", unit_id=context["audit_unit_id"],
+                        execution_status="completed", verdict="pass",
+                        applicability="applicable", reason_code="hollow_circle_complete",
+                        reason="图形检测通过", evidence_refs=[],
+                        evidence_items=[dict(
+                            material_id=m["material_id"], page_index=m["page_index"],
+                            fact="圆标：闭合空心圆", bbox=[0.2, 0.2, 0.5, 0.5],
+                        )],
+                        hit_rules=[], rule_results=[],
+                    )
+                """
+            ),
+            encoding="utf-8",
+        )
+        self.config_path.write_text(
+            json.dumps({
+                "mode": "team",
+                "extractor": "test_judge_ev_adapters:extract",
+                "judge": "test_judge_ev_adapters:judge",
+            }),
+            encoding="utf-8",
+        )
+        self.build()
+        context = dict(self.r014_cases[0]["context"], audit_unit_id="test_judge_ev_unit")
+        write_jsonl(self.input_path, [context])
+        completed = self.infer()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        (prediction,) = read_jsonl(self.predictions)
+        (trace,) = read_jsonl(self.trace)
+        self.assertEqual(prediction["execution_status"], "completed")
+        self.assertEqual(len(prediction["evidence"]), 1)
+        self.assertEqual(prediction["evidence"][0]["bbox"], [0.2, 0.2, 0.5, 0.5])
+        self.assertEqual(trace["judge_evidence_items"], prediction["evidence"])
+
 
 if __name__ == "__main__":
     unittest.main()

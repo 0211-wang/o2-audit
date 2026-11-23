@@ -213,11 +213,11 @@ class ProductUIAndRulesTests(_HTTPMixin, unittest.TestCase):
                 "audit_unit_id": "u_r014_1",
                 "rule_id": "R014",
                 "rule_version": "3.0",
-                "label": "pass",
+                "label": "reject",
                 "applicability": "applicable",
                 "execution_status": "completed",
-                "reason_code": "valid_batch",
-                "reason": "批次号 20320229-753 合法。",
+                "reason_code": "batch_number_missing",
+                "reason": "包装标签未见批次号字段。",
                 "evidence": [{
                     "material_id": "m_pkg_1",
                     "page_index": 1,
@@ -239,13 +239,31 @@ class ProductUIAndRulesTests(_HTTPMixin, unittest.TestCase):
         )
         run_id = imported["run_id"]
         detail = self.http_json(self.base_url, f"/api/runs/{run_id}/units/u_r014_1")
-        # P-UX-02 all 5 items on the same result
+        # P-UX-02 all 5 items on the same result + SOP label_conditions lookup
         self.assertEqual((detail["rule_id"], detail["rule_version"]), ("R014", "3.0"))
         self.assertIn("合法公历日期", detail["rule_source"]["rule_text"])
-        self.assertEqual(detail["verdict"]["label"], "pass")
+        self.assertEqual(detail["rule_source"].get("sop_file"), "sop/R014_3.0.json")
+        self.assertEqual(detail["verdict"]["label"], "reject")
+        self.assertIsNotNone(detail["verdict"]["sop_condition"])
+        self.assertEqual(detail["verdict"]["sop_condition"]["reason_code"], "batch_number_missing")
+        self.assertTrue(detail["verdict"]["sop_condition"]["condition"])
         self.assertTrue(detail["evidence"][0]["page_match"])
         self.assertEqual(detail["evidence"][0]["bbox"], [0.1, 0.2, 0.6, 0.35])
         self.assertEqual(detail["artifact"]["trace_id"], "tr_1")
+
+        # R001-R060 60-rule construction ledger & CSV export
+        ledger = self.http_json(self.base_url, "/api/ledger")
+        self.assertEqual(ledger["summary"]["total_advanced"], 60)
+        self.assertEqual(ledger["summary"]["sop_ready_count"], 60)
+        self.assertEqual(ledger["summary"]["handler_ready_count"], 60)
+        self.assertEqual(len(ledger["base_rules"]), 2)
+        self.assertEqual(len(ledger["advanced_rules"]), 60)
+        r014_row = next(r for r in ledger["advanced_rules"] if r["rule_id"] == "R014")
+        self.assertTrue(r014_row["imported"])
+        self.assertEqual(r014_row["infer_completed"], 1)
+        ledger_csv_raw, _ = self.http_bytes(self.base_url, "/api/ledger/export?format=csv")
+        ledger_csv_rows = list(csv.DictReader(io.StringIO(ledger_csv_raw.decode("utf-8"))))
+        self.assertEqual(len(ledger_csv_rows), 62)
 
         # P-TASK-07: material bytes served cleanly, unknown ID blocked
         img_bytes, mime = self.http_bytes(self.base_url, detail["evidence"][0]["image_url"])
