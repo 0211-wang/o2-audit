@@ -5,7 +5,7 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Implemented rules: B001 (3.0 / 3.1), R001–R024, R037–R054 (3.0). Every other
+Implemented rules: B001 (3.0 / 3.1), R001–R024, R037–R060 (3.0). Every other
 rule returns a *legal* ``execution_status=error`` result instead of a guessed
 verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
@@ -51,6 +51,15 @@ R019–R024 (F04 标签位置与载体) 判的是“字段印在哪里”，因�
 相邻标签”。R022 的 80 mm 门槛只读申报尺寸，不从照片估计；R023 的开封切线只读
 任务元数据（``opening_cut_lines`` / ``opening_edges``），切线穿过字段框判 reject，
 穿过空白边缘可以接受。
+
+R055–R060 (F10 适用条件与规则边界) 判的是“规则本身是否约束、约束到什么程度”，
+所以先读任务申报（``category`` / ``power_mode`` / ``declared_quantity`` /
+``production_date`` / ``declared_color_name`` / ``is_practice_box``）决定适用性，
+再读证据。R055 / R056 的“充电前阅读说明”“内含物清单”和 R059 的“空心圆”都是
+整行特征，只判有无，因此用 ``_feature_on`` 而不是 ``_field``（后者把两份材料的
+不同措辞当成冲突）。R060 的“较小”在规则与附件里都没有定义，只有“型号在外包装”
+这一条路径可以确证，附签路径一律 ambiguous；载体用 ``_carrier_value`` 读 B 的
+``carrier`` 事实或 ``label_on_carrier`` 关系，读不到时也不猜。
 """
 
 from __future__ import annotations
@@ -4345,6 +4354,503 @@ def _judge_r024(context, view, evidence_index, artifact):
     )
 
 
+# --------------------------------------------------------------------------
+# F10: 适用条件与规则边界（R055 – R060）
+# --------------------------------------------------------------------------
+
+_CHARGING_NOTICE_WORDS = (
+    "充电前阅读说明", "充电前请阅读", "充电前阅读", "充电说明", "充电注意事项",
+)
+_CONTENTS_WORDS = (
+    "内含物", "包装内含物", "包装清单", "随附物品", "包装内容",
+)
+_HOLLOW_CIRCLE_WORDS = ("空心圆", "空心圆圈", "空心标记")
+_NEGATIVE_WORDS = ("无", "没有", "不含", "否", "不", "缺少", "false", "no")
+_BLUE_WORDS = ("蓝", "blue")
+_MODEL_PREFIX_EPOCH = _datetime.date(2026, 1, 1)
+
+
+def _mentions(text, words):
+    return any(word in text for word in words)
+
+
+def _materials_with_any_role(context, roles):
+    return [
+        item for item in (context.get("materials") or [])
+        if isinstance(item, dict) and item.get("role") in roles
+        and isinstance(item.get("material_id"), str)
+    ]
+
+
+def _feature_on(context, view, evidence_index, roles, keys, words, *, negative_words=()):
+    """「整行特征」是否出现在这些角色、这些材料上。
+
+    R055 的“充电前阅读说明”、R056 的“内含物清单”、R059 的“空心圆”都只需要判断
+    “有没有”，因此两份材料写了不同措辞不算冲突。返回 ``(status, refs)``，status
+    取 observed / absent / unreadable 三者之一。
+    """
+    materials = {
+        item["material_id"] for item in _materials_with_any_role(context, roles)
+    }
+    readable, negative, unreadable = [], [], []
+
+    for key in keys:
+        for fact in view["facts"].get(key) or []:
+            owners = _fact_material_ids(fact, evidence_index)
+            if owners and not (owners & materials):
+                continue
+            refs = _evidence_refs([fact], evidence_index)
+            status = fact.get("status")
+            if status == FACT_UNREADABLE:
+                unreadable.extend(refs)
+                continue
+            if status != FACT_OBSERVED:
+                continue
+            value = normalize_text(fact.get("value"))
+            if _is_unreadable(value):
+                unreadable.extend(refs)
+                continue
+            if as_bool(fact.get("value")) is False:
+                negative.extend(refs)
+                continue
+            readable.extend(refs)
+
+    for line, evidence_id, owner in _text_lines(evidence_index):
+        if owner not in materials:
+            continue
+        match = _FIELD_LINE.match(line)
+        if match is None:
+            if _is_unreadable(line):
+                unreadable.append(evidence_id)
+                continue
+            if _mentions(normalize_text(line), words):
+                readable.append(evidence_id)
+            continue
+        label = normalize_text(match.group("label"))
+        value = match.group("value").strip()
+        plain = normalize_text(value)
+        if not _mentions(label, words) and not _mentions(plain, words):
+            continue
+        if _is_unreadable(value) or not plain:
+            unreadable.append(evidence_id)
+            continue
+        if negative_words and _mentions(plain, negative_words):
+            negative.append(evidence_id)
+            continue
+        readable.append(evidence_id)
+
+    if readable:
+        return FACT_OBSERVED, sorted(set(readable))
+    if negative:
+        return FACT_ABSENT, sorted(set(negative))
+    if unreadable:
+        return FACT_UNREADABLE, sorted(set(unreadable))
+    return FACT_ABSENT, []
+
+
+def _tag_link_signal(view, evidence_index):
+    """附签与包装的连接关系：observed / absent / unknown。"""
+    statuses = set(_relation_statuses(view, "tag_attached_to_package"))
+    field = _field(
+        view, evidence_index, ("tag_link_visible", "tag_attached_to_package"), (),
+    )
+    statuses.update(fact.get("status") for fact in view["facts"].get("tag_link_visible") or [])
+    if field["status"] == FACT_OBSERVED:
+        flag = as_bool(field["value"])
+        if flag is True:
+            statuses.add(FACT_OBSERVED)
+        elif flag is False:
+            statuses.add(FACT_ABSENT)
+        else:
+            statuses.add(FACT_UNKNOWN)
+    if FACT_OBSERVED in statuses:
+        return FACT_OBSERVED
+    if FACT_ABSENT in statuses:
+        return FACT_ABSENT
+    return FACT_UNKNOWN
+
+
+def _judge_r055(context, view, evidence_index, artifact):
+    """R055：只有“桌面灯 + 可充电”才要求包装带“充电前阅读说明”。"""
+    category = normalize_text(_metadata(context, "category", "product_category"))
+    power_mode = normalize_text(_metadata(context, "power_mode", "power_supply", "power_type"))
+    if not category or not power_mode:
+        missing = [
+            name for name, value in (("category", category), ("power_mode", power_mode))
+            if not value
+        ]
+        return _decision(
+            "ambiguous", "applicable", "applicability_unknown",
+            "申报缺少{}，无法确认本条是否适用于本商品，按证据不足处理。".format(
+                "、".join(missing)
+            ),
+            [],
+        )
+    if "桌面灯" not in category or "可充电" not in power_mode:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "申报类别为“{}”、供电方式为“{}”，本条只约束“桌面灯且可充电”的商品，"
+            "对本商品不施加约束。".format(category, power_mode),
+            [],
+        )
+
+    status, refs = _feature_on(
+        context, view, evidence_index, ("package_photos",),
+        ("charging_notice", "charging_notice_text", "text_block"),
+        _CHARGING_NOTICE_WORDS,
+    )
+    if status == FACT_OBSERVED:
+        return _decision(
+            "pass", "applicable", "charging_notice_present",
+            "商品为桌面灯且可充电，包装上已印制“充电前阅读说明”，满足本条。", refs,
+        )
+    if status == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "charging_notice_unreadable",
+            "包装实拍图中有不可读区域，无法确认是否包含“充电前阅读说明”，按证据不足处理。",
+            refs,
+        )
+    return _decision(
+        "reject", "applicable", "charging_notice_missing",
+        "商品为桌面灯且可充电，但完整清晰的包装图内没有“充电前阅读说明”，不满足本条。",
+        refs,
+    )
+
+
+def _judge_r056(context, view, evidence_index, artifact):
+    """R056：申报数量大于 1 时包装须有“内含物”清单。"""
+    raw = _metadata(context, "declared_quantity", "quantity", "pack_quantity")
+    quantity = _number(raw)
+    if quantity is None:
+        return _decision(
+            "ambiguous", "applicable", "declared_quantity_unknown",
+            "申报数量缺失或无法解析（{}），不能判断是否触发多件装要求，按证据不足处理。".format(
+                normalize_text(raw) or "空"
+            ),
+            [],
+        )
+    if quantity <= 0 or quantity != int(quantity):
+        return _decision(
+            "ambiguous", "applicable", "declared_quantity_invalid",
+            "申报数量“{}”不是正整数，不能判断是否触发多件装要求，按证据不足处理。".format(
+                normalize_text(raw)
+            ),
+            [],
+        )
+    if int(quantity) == 1:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "申报数量为 1 件，本条只约束多件装，对单件商品不施加约束。", [],
+        )
+
+    status, refs = _feature_on(
+        context, view, evidence_index, ("package_photos",),
+        ("contents_list", "package_contents", "text_block"), _CONTENTS_WORDS,
+    )
+    if status == FACT_OBSERVED:
+        return _decision(
+            "pass", "applicable", "contents_list_present",
+            "申报数量为 {} 件，包装上已列明内含物清单，满足本条。".format(int(quantity)), refs,
+        )
+    if status == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "contents_list_unreadable",
+            "包装实拍图中有不可读区域，无法确认是否列明内含物清单，按证据不足处理。", refs,
+        )
+    return _decision(
+        "reject", "applicable", "contents_list_missing",
+        "申报数量为 {} 件，但完整清晰的包装图内没有内含物清单，不满足本条。".format(
+            int(quantity)
+        ),
+        refs,
+    )
+
+
+def _judge_r057(context, view, evidence_index, artifact):
+    """R057：材料编号“包装可见”或“固定附签可见且连接明确”，任一方案完整即可。"""
+    label_keys = ("material_number", "material_no")
+    label_labels = ("材料编号", "材料号", "编号")
+    package_number = _material_field_all(
+        context, view, evidence_index,
+        _materials_with_any_role(context, ("package_photos",)),
+        label_keys, label_labels,
+    )
+    tag_number = _material_field_all(
+        context, view, evidence_index,
+        _materials_with_any_role(context, ("tag_photos",)),
+        label_keys, label_labels,
+    )
+    package_refs = package_number["refs"]
+    tag_refs = tag_number["refs"]
+
+    if package_number["status"] == FACT_OBSERVED:
+        return _decision(
+            "pass", "applicable", "number_on_package",
+            "材料编号 {} 直接可见于包装，方案一完整满足。".format(package_number["value"]),
+            package_refs,
+        )
+
+    link = _tag_link_signal(view, evidence_index)
+    if tag_number["status"] == FACT_OBSERVED:
+        if link == FACT_OBSERVED:
+            return _decision(
+                "pass", "applicable", "number_on_attached_tag",
+                "材料编号 {} 可见于固定附签，且附签与包装的连接关系同时可见，"
+                "方案二完整满足。".format(tag_number["value"]),
+                tag_refs,
+            )
+        if link == FACT_ABSENT:
+            return _decision(
+                "reject", "applicable", "tag_detached",
+                "材料编号只出现在附签上，但附签与包装的连接关系不可见，"
+                "两个方案都没有完整满足（规则不允许拼接不完整方案）。",
+                tag_refs,
+            )
+        return _decision(
+            "ambiguous", "applicable", "tag_connection_unknown",
+            "材料编号只出现在附签上，但无法确认附签与包装的连接关系，按证据不足处理。",
+            tag_refs,
+        )
+
+    if package_number["status"] == "conflict" or tag_number["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "material_number_conflict",
+            "多份材料给出不同的材料编号（{}），无法确定以哪一份为准。".format(
+                "、".join(sorted(set(package_number["values"] + tag_number["values"])))
+            ),
+            package_refs + tag_refs,
+        )
+    if FACT_UNREADABLE in (package_number["status"], tag_number["status"]):
+        return _decision(
+            "ambiguous", "applicable", "material_number_unreadable",
+            "材料编号在包装与附签上都不可读，两个方案都无法确认，按证据不足处理。",
+            package_refs + tag_refs,
+        )
+    return _decision(
+        "reject", "applicable", "material_number_missing",
+        "完整清晰的包装与附签图内都没有材料编号，两个方案都没有满足。",
+        package_refs + tag_refs,
+    )
+
+
+def _judge_r058(context, view, evidence_index, artifact):
+    """R058：生产日期决定型号前缀（2026-01-01 前 OLD-，当天及之后 NEW-）。"""
+    declared = _metadata(context, "production_date", "manufacture_date", "production_day")
+    field = _field(
+        view, evidence_index, ("production_date", "manufacture_date"),
+        ("生产日", "生产日期"),
+    )
+    refs = field["refs"]
+
+    when = None
+    if normalize_text(declared):
+        ok, parsed = parse_calendar_date(declared)
+        if not ok or parsed is None:
+            return _decision(
+                "ambiguous", "applicable", "production_date_invalid",
+                "任务给出的生产日期“{}”不是合法公历日期，无法判断型号前缀要求，"
+                "按证据不足处理。".format(normalize_text(declared)),
+                refs,
+            )
+        when = parsed
+    elif field["status"] == FACT_OBSERVED:
+        ok, parsed = parse_calendar_date(field["value"])
+        if not ok or parsed is None:
+            return _decision(
+                "ambiguous", "applicable", "production_date_invalid",
+                "证据中的生产日期“{}”不是合法公历日期，无法判断型号前缀要求，"
+                "按证据不足处理。".format(field["value"]),
+                refs,
+            )
+        when = parsed
+    elif field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "production_date_conflict",
+            "多份材料给出不同的生产日期（{}），无法确定以哪一份为准。".format(
+                "、".join(field["values"])
+            ),
+            refs,
+        )
+    elif field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "production_date_unreadable",
+            "生产日期不可读，无法判断型号前缀要求，按证据不足处理。", refs,
+        )
+    else:
+        return _decision(
+            "ambiguous", "applicable", "production_date_unknown",
+            "没有生产日期，无法判断型号前缀要求，按证据不足处理。", refs,
+        )
+
+    model_field = _field(view, evidence_index, ("model", "main_model"), _MAIN_MODEL_LABELS)
+    model_refs = model_field["refs"]
+    if model_field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "model_conflict",
+            "多份材料给出不同的型号（{}），无法核对前缀。".format(
+                "、".join(model_field["values"])
+            ),
+            model_refs,
+        )
+    if model_field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "model_unreadable",
+            "型号不可读，无法核对型号前缀，按证据不足处理。", model_refs,
+        )
+    if model_field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "model_unknown",
+            "没有读到型号，无法核对型号前缀，按证据不足处理。", model_refs,
+        )
+
+    expected = "OLD-" if when < _MODEL_PREFIX_EPOCH else "NEW-"
+    value = model_field["value"]
+    if value.startswith(expected):
+        return _decision(
+            "pass", "applicable", "model_prefix_valid",
+            "生产日期为 {}，型号“{}”以要求的“{}”开头，满足本条。".format(
+                when.isoformat(), value, expected
+            ),
+            model_refs,
+        )
+    return _decision(
+        "reject", "applicable", "model_prefix_mismatch",
+        "生产日期为 {}，型号须以“{}”开头（前缀按原文大小写精确比较），"
+        "实际型号为“{}”。".format(when.isoformat(), expected, value),
+        model_refs,
+    )
+
+
+def _judge_r059(context, view, evidence_index, artifact):
+    """R059：本条对“蓝色练习盒”的规定自相矛盾，只能判 ambiguous。"""
+    practice = _metadata(context, "is_practice_box", "practice_box")
+    flag = as_bool(practice)
+    if practice is None or flag is None:
+        return _decision(
+            "ambiguous", "applicable", "practice_scenario_unknown",
+            "没有练习盒场景标记，无法确认本条的约束范围，按证据不足处理。", [],
+        )
+    if flag is False:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "任务未标记练习盒场景，本条只约束练习盒，对本商品不施加约束。", [],
+        )
+
+    color = normalize_text(_metadata(
+        context, "declared_color_name", "color", "declared_color", "color_name",
+        "declared_color_version",
+    ))
+    color_refs = []
+    if not color:
+        color_field = _field(
+            view, evidence_index, ("color", "declared_color"), ("颜色", "颜色名称"),
+        )
+        color_refs = color_field["refs"]
+        if color_field["status"] == FACT_OBSERVED:
+            color = normalize_text(color_field["value"])
+    if not color:
+        return _decision(
+            "ambiguous", "applicable", "color_unknown",
+            "无法确认练习盒的颜色，而“是否蓝色”直接决定正面该不该出现空心圆，"
+            "按证据不足处理。",
+            color_refs,
+        )
+    if _mentions(color.casefold(), _BLUE_WORDS):
+        return _decision(
+            "ambiguous", "applicable", "conflicting_requirements",
+            "申报颜色为“{}”：本条同一条款既要求练习盒正面展示空心圆，又要求蓝色练习盒"
+            "正面不得出现空心圆，两项要求同级且未指定例外或优先级，结论自相矛盾，"
+            "按 ambiguous 处理。".format(color),
+            color_refs,
+        )
+
+    status, refs = _feature_on(
+        context, view, evidence_index,
+        ("product_photos", "package_photos", "tag_photos"),
+        ("hollow_circle", "hollow_circle_mark"), _HOLLOW_CIRCLE_WORDS,
+        negative_words=_NEGATIVE_WORDS,
+    )
+    if status == FACT_OBSERVED:
+        return _decision(
+            "pass", "applicable", "hollow_circle_present",
+            "申报颜色为“{}”、非蓝色，正面展示可见空心圆，满足本条。".format(color), refs,
+        )
+    if status == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "hollow_circle_unreadable",
+            "正面视图中有不可读区域，无法确认空心圆是否存在，按证据不足处理。", refs,
+        )
+    return _decision(
+        "reject", "applicable", "hollow_circle_missing",
+        "申报颜色为“{}”、非蓝色，但完整清晰的正面视图内没有空心圆，不满足本条。".format(
+            color
+        ),
+        refs,
+    )
+
+
+def _judge_r060(context, view, evidence_index, artifact):
+    """R060：“较小练习盒”没有定义，因此只能接受“型号在外包装”这一条路径。"""
+    package = _materials_with_any_role(context, _F01_PACKAGE_ROLES + ("tag_photos",))
+    if not package:
+        return _decision(
+            "ambiguous", "applicable", "package_not_submitted",
+            "任务没有提交包装或附签实拍图，无法核验型号的印制位置，按证据不足处理。", [],
+        )
+
+    field = _field(view, evidence_index, ("model", "main_model"), _MAIN_MODEL_LABELS)
+    refs = field["refs"]
+    if field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "model_conflict",
+            "多份材料给出不同的型号（{}），无法确认型号印制位置。".format(
+                "、".join(field["values"])
+            ),
+            refs,
+        )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "model_unreadable",
+            "包装路径上的型号不可读，无法确认型号位于哪个允许位置，按证据不足处理。",
+            refs,
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "model_missing",
+            "完整清晰的包装与附签图内都没有型号，外包装与附签两个允许位置都未满足。",
+            refs,
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "model_unknown",
+            "型号的抽取状态未知，无法确认型号印制位置，按证据不足处理。", refs,
+        )
+
+    carrier = _carrier_value(view)
+    if carrier == "outer_package":
+        return _decision(
+            "pass", "applicable", "model_on_package",
+            "型号“{}”印在外包装上，不依赖“较小”的定义即可满足本条。".format(
+                field["value"]
+            ),
+            refs,
+        )
+    if carrier == "attached_tag":
+        return _decision(
+            "ambiguous", "applicable", "smaller_threshold_undefined",
+            "型号“{}”只出现在附签上：只有“较小练习盒”才允许放在附签，"
+            "而本条与任务附件都没有定义“较小”的尺寸范围或判别方法，"
+            "不能替规则猜一个阈值，按 ambiguous 处理。".format(field["value"]),
+            refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "carrier_unknown",
+        "读到型号“{}”，但无法确认它印在外包装还是附签上，"
+        "而两个允许位置对应不同结论，按证据不足处理。".format(field["value"]),
+        refs,
+    )
+
+
 HANDLERS = {
     "R001": _judge_r001,
     "R002": _judge_r002,
@@ -4388,6 +4894,12 @@ HANDLERS = {
     "R052": _judge_r052,
     "R053": _judge_r053,
     "R054": _judge_r054,
+    "R055": _judge_r055,
+    "R056": _judge_r056,
+    "R057": _judge_r057,
+    "R058": _judge_r058,
+    "R059": _judge_r059,
+    "R060": _judge_r060,
     "B001": _judge_b001,
 }
 
@@ -4435,6 +4947,12 @@ VERSION_SUPPORT = {
     "R052": ("3.0",),
     "R053": ("3.0",),
     "R054": ("3.0",),
+    "R055": ("3.0",),
+    "R056": ("3.0",),
+    "R057": ("3.0",),
+    "R058": ("3.0",),
+    "R059": ("3.0",),
+    "R060": ("3.0",),
 }
 
 
