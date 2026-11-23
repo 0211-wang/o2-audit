@@ -138,6 +138,17 @@ _VIOLATION_MARKERS = (
 )
 _COMPLIANCE_MARKERS = ("符合", "一致", "满足", "通过", "正常", "合规")
 
+# Rule-required fact relevance (L-FUNC-12): a completed row's evidence facts
+# must at least name the field the rule audits (deterministic text proxy —
+# no image access, no references consulted). "运输记录 356876" or
+# "包装资料 / 正面" names no audited field and grounds nothing for R014:
+# 引用核验（材料在输入里）≠ 内容核验（内容支持该规则的结论）。
+_RULE_FACT_KEYWORDS: dict[str, tuple] = {
+    # R014 audits 批次号: keyword form or the audited value pattern itself
+    "R014": (re.compile(r"批次号|批号|batch", re.IGNORECASE),
+             re.compile(r"\d{8}-\d{3}")),
+}
+
 
 def _content_issues(row, task):
     """Content-support codes (L-FUNC-10/12): does the cited content actually
@@ -169,6 +180,13 @@ def _content_issues(row, task):
         any(marker in fact for marker in _COMPLIANCE_MARKERS) for fact in facts
     ):
         codes.append("evidence_fact_contradicts_conclusion")
+    # L-FUNC-12: facts that never name the rule's audited field cannot
+    # support any verdict for that rule (R014 needs 批次号 evidence).
+    relevant = _RULE_FACT_KEYWORDS.get(task.get("rule_id"))
+    if relevant and not any(
+        pattern.search(fact) for pattern in relevant for fact in facts
+    ):
+        codes.append("evidence_fact_not_relevant_to_rule")
     return codes
 
 
