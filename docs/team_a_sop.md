@@ -81,9 +81,10 @@ py -3 -B tools/check_sop.py --json   # 机器可读（测试与 CI 用）
 | B001 专项 | `applicability.conjunction == "all_of"`、条件覆盖 market/category/power_mode、`short_circuit`/`unknown_handling`/`data_isolation` 非空、`normalization` 出现对应版本的毫米阈值、`decision_order` ≥ 6 步 |
 | 原文同步 | 有官方资料包时，把 `rule_texts.json` 与资料包逐条比对，防原文漂移 |
 
-本分支只实现了 49 条 handler，缺 12 条（R019–R024、R055–R060，分别在 PR #28 与
-PR #29 上）。校验器对「SOP 有、本分支没 handler」的规则记为 `pending` 并跳过代码比对，
-不判失败——这样各分支都能独立通过，合并后自动变成全量校验。
+本分支实现了 61 个 handler（B001 双版本 + R001–R060），校验器报告
+`SOP 文件 62 份 / 覆盖规则 61 条 / 本分支 handler 61 个`，`pending` 为空。校验器仍保留
+「SOP 有、本分支没 handler」的分类（记为 `pending` 并跳过代码比对，不判失败），
+供单条规则的 PR 独立通过；merging 之后自动变成全量校验。
 
 ## 5. 三处一致是怎么做到的
 
@@ -136,8 +137,8 @@ B001 的阈值另有专门检查：`normalization` 里必须出现
 1. **通用规则是模板化的**：R001–R060 的 `decision_order` 是 5 步通用骨架，不是逐条
    手写；逐条细节（哪个字段先看、什么情况先 reject）仍在代码与 `label_conditions`
    的 reason_code 里，SOP 只保证「读什么、按什么顺序、什么结论」与代码一致。
-2. **只覆盖已实现规则**：本分支 49 个 handler 参与代码一致性校验，其余 12 条记为
-   `pending`；合并 PR #28/#29 后自动纳入。
+2. **代码一致性要求 handler 已合入**：61 个 handler 全部参与比对；尚未实现某条规则的
+   分支上，那条只做模板与引用校验（记 `pending`），不会因为缺 handler 而失败。
 3. **事实键靠字符串字面量提取**：如果某个 handler 用变量拼 key（例如
    `field % "_date"`），`sop_codes.py` 抓不到，`facts_to_check` 会漏——新增规则时
    请把 key 写成完整字面量。

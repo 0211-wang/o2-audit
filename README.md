@@ -134,6 +134,8 @@ python -B app.py iterate --base BASELINE_DIR --feedback FEEDBACK_JSON --input RE
 
 在建设配置中设置 `"iteration_decider": "模块:函数"`，由 A 实现 `decide(feedback, inputs, artifacts)`。三个参数使用独立副本，`artifacts` 按 `(rule_id, rule_version)` 索引冻结规则及配置。返回的 `decisions` 对每个 packet 记录 `accept/reject/defer`、`reason` 和 `rule_citations`。每条引用包含 `rule_id`、`rule_version` 和原文中的 `quote`。可执行配置更新放在 `updates`，每项包含 `rule_id`、`rule_version`、完整新 `config` 和支撑改动的 `packet_ids`。更新必须绑定同规则版本的已采纳反馈。
 
+团队配置里已写入 `"iteration_decider": "team_a_iteration:decide"`（见 `config/team.json`）。A 侧策略按顺序判定：①冻结配置与冻结规则原文不一致时，采纳为配置修正并把阈值校回原文（只改配置，不改规则）；②建议与原文相反时拒绝，引用原文原句；③建议落在原文覆盖范围内时视为实现缺陷，采纳但不改配置；④找不到原文依据时延后。所有 `quote` 都是冻结 `rule_text` 的子串，`decide` 返回后仍由 `src/iteration.py` 的契约校验兜底。生成与校验命令见 `docs/team_a_iteration.md`。
+
 没有配置决策适配器时，建议逐条记为 `defer`，生成 `no_change` 候选并保留原 policy。实际改动记录在候选的 `iteration_report.json`，无关规则复用原产物哈希。整体目录哈希会包含这份报告。迭代过程分需 A 提供逐条判断和原文依据。
 
 开发阶段可用独立评估进程检查公开 repair/protected 回归。把两组任务合成 `ALL_INPUTS`，对应公开参考放入 `PUBLIC_REFERENCES`，baseline 与 candidate 分别在同一批任务上生成预测。

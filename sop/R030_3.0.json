@@ -23,6 +23,10 @@
     },
     "facts_to_check": [
       {
+        "fact": "attached_tag",
+        "reading": "该规则读取的抽取器事实键：attached_tag。"
+      },
+      {
         "fact": "circle_ring",
         "reading": "该规则读取的抽取器事实键：circle_ring。"
       },
@@ -33,6 +37,10 @@
       {
         "fact": "is_standard_front_view",
         "reading": "该规则读取的抽取器事实键：is_standard_front_view。"
+      },
+      {
+        "fact": "outer_package",
+        "reading": "该规则读取的抽取器事实键：outer_package。"
       },
       {
         "fact": "square_ring",
