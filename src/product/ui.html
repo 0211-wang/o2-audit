@@ -1,0 +1,2033 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>O2 AI 商品审核官 — 产品控制台</title>
+  <style>
+    :root {
+      --bg: #f4f6f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #dfe5ee;
+      --border-strong: #c6d0df;
+      --text: #162032;
+      --muted: #5a687d;
+      --primary: #1f5eff;
+      --primary-hover: #1749cc;
+      --primary-soft: #edf3ff;
+      --ok: #137a46;
+      --ok-soft: #e9f8ef;
+      --warn: #a35e00;
+      --warn-soft: #fff5e3;
+      --err: #c2272d;
+      --err-soft: #fdeeee;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      --radius: 10px;
+      --shadow: 0 1px 3px rgba(16, 24, 40, 0.06);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--text);
+      background: var(--bg);
+    }
+    .topbar {
+      background: #0f1b33;
+      color: #ffffff;
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-badge {
+      background: var(--primary);
+      color: #fff;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      letter-spacing: 0.4px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    .workspace-meta {
+      font-size: 12px;
+      color: #b7c5dd;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .workspace-meta code {
+      font-family: var(--mono);
+      background: rgba(255,255,255,0.1);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: #eef4ff;
+    }
+
+    /* P-UX-01 Fixed 5 Quick Entrypoints Bar */
+    .quickbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .quickbar-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-right: 4px;
+    }
+    .quick-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--surface-alt);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.12s ease;
+    }
+    .quick-btn:hover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+    .quick-btn .tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    /* P-UX-04 Five Key Views Nav */
+    .navtabs {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .navtab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 11px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      border-bottom: 3px solid transparent;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .navtab:hover { color: var(--text); }
+    .navtab.active {
+      color: var(--primary);
+      border-bottom-color: var(--primary);
+    }
+    .count-pill {
+      font-size: 11px;
+      font-family: var(--mono);
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .navtab.active .count-pill {
+      background: var(--primary-soft);
+      border-color: #c5d7ff;
+      color: var(--primary);
+    }
+
+    .container {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 16px 20px 40px;
+    }
+    .view { display: none; }
+    .view.active { display: block; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .grid-evidence { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 16px; align-items: start; }
+    @media (max-width: 980px) {
+      .grid-2, .grid-evidence { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+    .card.highlight {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 2px; font-family: var(--mono); }
+    .kpi-val.ok { color: var(--ok); }
+    .kpi-val.warn { color: var(--warn); }
+    .kpi-val.err { color: var(--err); }
+
+    .form-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: flex-end;
+      margin-bottom: 10px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 180px;
+      flex: 1;
+    }
+    .field.compact { flex: 0 0 auto; min-width: 120px; }
+    label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 13px;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea { font-family: var(--mono); min-height: 76px; resize: vertical; }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px var(--primary-soft);
+    }
+
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: #fff;
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--surface-alt); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-ok {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #fff;
+    }
+    .btn-warn {
+      background: var(--warn-soft);
+      border-color: #ebc27a;
+      color: var(--warn);
+    }
+    .btn-err {
+      background: var(--err-soft);
+      border-color: #f0b2b5;
+      color: var(--err);
+    }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: var(--mono);
+    }
+    .badge-ok { background: var(--ok-soft); color: var(--ok); }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); }
+    .badge-err { background: var(--err-soft); color: var(--err); }
+    .badge-info { background: var(--primary-soft); color: var(--primary); }
+    .badge-muted { background: #edf1f7; color: var(--muted); }
+
+    .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+
+    /* P-UX-03 Structured Error Feedback Box */
+    .feedback-box {
+      border: 1px solid #f0b2b5;
+      background: var(--err-soft);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      margin-bottom: 14px;
+    }
+    .feedback-box.info {
+      border-color: #c5d7ff;
+      background: var(--primary-soft);
+    }
+    .feedback-box.warn {
+      border-color: #ebc27a;
+      background: var(--warn-soft);
+    }
+    .feedback-title {
+      font-weight: 700;
+      color: var(--err);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .feedback-box.warn .feedback-title { color: var(--warn); }
+    .feedback-box.info .feedback-title { color: var(--primary); }
+    .feedback-grid {
+      display: grid;
+      grid-template-columns: 90px 1fr;
+      gap: 4px 10px;
+      font-size: 13px;
+      margin-bottom: 8px;
+    }
+    .feedback-key { color: var(--muted); font-weight: 600; }
+    .feedback-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      max-width: 440px;
+      background: #162032;
+      color: #fff;
+      padding: 10px 14px;
+      border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+      font-size: 13px;
+      z-index: 999;
+      display: none;
+    }
+    .toast.show { display: block; }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-alt);
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    tr:hover td { background: #fafcff; }
+    tr.selected td { background: var(--primary-soft); }
+
+    .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .pill-btn {
+      border: 1px solid var(--border-strong);
+      background: #fff;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .pill-btn.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    /* Evidence & P-UX-02 Layout */
+    .unit-list {
+      max-height: 680px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .unit-item {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .unit-item:last-child { border-bottom: none; }
+    .unit-item:hover { background: var(--surface-alt); }
+    .unit-item.active { background: var(--primary-soft); border-left: 3px solid var(--primary); }
+
+    .explain-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .explain-block {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: var(--surface-alt);
+    }
+    .explain-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--primary);
+      margin-bottom: 6px;
+    }
+    .rule-text-box {
+      max-height: 150px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    .canvas-stage {
+      background: #101827;
+      border-radius: 8px;
+      padding: 10px;
+      text-align: center;
+      overflow: auto;
+      min-height: 260px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .canvas-stage canvas {
+      max-width: 100%;
+      height: auto;
+      border-radius: 4px;
+      background: #fff;
+    }
+    .evidence-row {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 6px;
+      cursor: pointer;
+      background: #fff;
+    }
+    .evidence-row:hover { border-color: var(--primary); }
+    .evidence-row.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    /* Rule Detail Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 27, 51, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: #fff;
+      border-radius: 12px;
+      max-width: 780px;
+      width: 100%;
+      max-height: 86vh;
+      overflow-y: auto;
+      padding: 18px 20px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.25);
+    }
+    .checkbox-group { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .checkbox-group label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 500;
+      color: var(--text);
+      cursor: pointer;
+    }
+    pre.json-pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 10px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 220px;
+      margin: 6px 0 0;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">O2 1.3.1</span>
+      <h1>AI 商品审核官 — 离线产品控制台</h1>
+    </div>
+    <div class="workspace-meta">
+      <span>工作区：<code id="hdr-workspace">加载中...</code></span>
+      <span>活动版本：<code id="hdr-active-sha">未激活</code></span>
+      <button class="btn btn-sm" onclick="refreshAll()" title="从 SQLite 与持久化目录重新加载全部状态">刷新持久化状态</button>
+    </div>
+  </header>
+
+  <!-- P-UX-01: 5 Fixed Discoverable Entrypoints -->
+  <section class="quickbar" aria-label="快捷入口">
+    <span class="quickbar-label">核心快捷入口：</span>
+    <button class="quick-btn" data-task="P-TASK-01" onclick="jumpEntry('rules', 'card-rule-import')">
+      导入全部规则 <span class="tag">P-TASK-01</span>
+    </button>
+    <button class="quick-btn" data-task="P-TASK-04" onclick="jumpEntry('builds', 'card-single-build')">
+      单条真实构建 <span class="tag">P-TASK-04</span>
+    </button>
+    <button class="quick-btn" data-task="P-TASK-07" onclick="jumpEntry('evidence', 'card-evidence-viewer')">
+      证据定位 <span class="tag">P-TASK-07</span>
+    </button>
+    <button class="quick-btn" data-task="P-TASK-13" onclick="jumpEntry('versions', 'card-version-manage')">
+      候选激活 <span class="tag">P-TASK-13</span>
+    </button>
+    <button class="quick-btn" data-task="P-TASK-14" onclick="jumpEntry('versions', 'card-version-rollback')">
+      版本回滚 <span class="tag">P-TASK-14</span>
+    </button>
+  </section>
+
+  <!-- P-UX-04: 5 Key Views -->
+  <nav class="navtabs" aria-label="主视图导航">
+    <button class="navtab active" data-view="rules" onclick="switchView('rules')">
+      规则管理 <span class="count-pill" id="tab-count-rules">0</span>
+    </button>
+    <button class="navtab" data-view="builds" onclick="switchView('builds')">
+      构建状态 <span class="count-pill" id="tab-count-builds">0</span>
+    </button>
+    <button class="navtab" data-view="evidence" onclick="switchView('evidence')">
+      审核证据 <span class="count-pill" id="tab-count-runs">0</span>
+    </button>
+    <button class="navtab" data-view="versions" onclick="switchView('versions')">
+      版本比较 <span class="count-pill" id="tab-count-versions">0</span>
+    </button>
+    <button class="navtab" data-view="plugins" onclick="switchView('plugins')">
+      插件配置 <span class="count-pill" id="tab-count-plugins">0</span>
+    </button>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== VIEW 1: 规则管理 ==================== -->
+    <section id="view-rules" class="view active">
+      <div class="kpi-row">
+        <div class="kpi"><div class="kpi-label">唯一规则 ID 数</div><div class="kpi-val ok" id="kpi-unique-rules">0</div></div>
+        <div class="kpi"><div class="kpi-label">活动规则版本数</div><div class="kpi-val" id="kpi-active-rules">0</div></div>
+        <div class="kpi"><div class="kpi-label">历史导入批次数</div><div class="kpi-val" id="kpi-import-batches">0</div></div>
+        <div class="kpi"><div class="kpi-label">最近导入异常行</div><div class="kpi-val err" id="kpi-last-import-errors">0</div></div>
+      </div>
+
+      <div id="rules-error-slot"></div>
+
+      <div class="card" id="card-rule-import">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">导入规则（P-TASK-01 / 02 / 03）</h2>
+            <div class="card-sub">支持本地 JSONL 路径导入或浏览器上传文件；重复导入保持唯一去重，异常行精确报告行号且保留合法规则。</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="import-rules-path">规则 JSONL 文件路径</label>
+            <input type="text" id="import-rules-path" placeholder="/绝对路径/01_规则包/进阶规则60条.jsonl" />
+          </div>
+          <div class="field compact">
+            <label for="import-rules-file">或选择本地 JSONL 文件</label>
+            <input type="file" id="import-rules-file" accept=".jsonl,.txt,.json" />
+          </div>
+          <button class="btn btn-primary" onclick="submitRuleImport()">导入规则</button>
+        </div>
+        <div class="form-row" style="margin-bottom:0">
+          <div class="field">
+            <label for="import-rules-text">或直接粘贴 JSONL 文本（可选，优先于路径）</label>
+            <textarea id="import-rules-text" placeholder='{"rule_id":"R001","version":"3.0","rule_text":"..."}'></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">活动规则台账与原文追溯（P-TASK-08）</h2>
+            <div class="card-sub">按 (rule_id, version) 唯一存储；支持查看指定版本原文与 SHA-256，或直接发起单条真实构建。</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" id="rule-search" placeholder="搜索规则 ID / 标题 / 原文..." style="width:240px" oninput="renderRulesTable()" />
+            <button class="btn btn-sm" onclick="loadRules()">刷新</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>规则 ID</th>
+                <th>版本</th>
+                <th>标题 / 规则族</th>
+                <th>原文摘要</th>
+                <th>原文 SHA-256</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="rules-tbody">
+              <tr><td colspan="6" style="color:var(--muted)">尚未导入规则，请先使用上方“导入规则”。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">规则导入历史与异常行记录</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>导入批次 ID</th>
+                <th>来源</th>
+                <th>总行数</th>
+                <th>有效 / 新增 / 未变 / 更新</th>
+                <th>异常行数与行号明细</th>
+                <th>时间</th>
+              </tr>
+            </thead>
+            <tbody id="import-batches-tbody">
+              <tr><td colspan="6" style="color:var(--muted)">暂无导入记录。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: 构建状态 ==================== -->
+    <section id="view-builds" class="view">
+      <div id="builds-error-slot"></div>
+
+      <div class="grid-2">
+        <div class="card" id="card-single-build">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">单条真实构建（P-TASK-04）</h2>
+              <div class="card-sub">拉起真实 CLI 构建子进程，生成可加载 policy 产物并记录真实 PID、Job ID 与 Attempt ID。</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="single-rule-select">选择规则</label>
+              <select id="single-rule-select"></select>
+            </div>
+            <div class="field">
+              <label for="single-config-path">构建配置路径（留空默认 team.json）</label>
+              <input type="text" id="single-config-path" placeholder="默认 config/team.json" />
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:0;justify-content:space-between">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="single-auto-register" /> 构建成功后自动注册到版本库
+            </label>
+            <button class="btn btn-primary" onclick="runSingleBuild()">执行单条真实构建</button>
+          </div>
+          <div id="single-build-result" style="margin-top:10px"></div>
+        </div>
+
+        <div class="card" id="card-batch-build">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">批量构建与断点续跑（P-TASK-05 / 06 / 10 / 11）</h2>
+              <div class="card-sub">默认构建全部已导入规则；可设 limit 分段保存断点，或直接指定含坏记录的 JSONL 路径验收失败过滤。</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="batch-rules-path">可选：外部规则 JSONL 路径（留空则用活动规则库）</label>
+              <input type="text" id="batch-rules-path" placeholder="留空表示构建当前活动规则库全部规则" />
+            </div>
+            <div class="field compact" style="max-width:130px">
+              <label for="batch-limit">断点 limit（可选）</label>
+              <input type="number" id="batch-limit" min="1" placeholder="全部" />
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:0">
+            <div class="field">
+              <label for="batch-config-path">构建配置路径（留空默认 team.json）</label>
+              <input type="text" id="batch-config-path" placeholder="默认 config/team.json" />
+            </div>
+            <button class="btn btn-primary" onclick="runBatchBuild()">启动批量构建</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">构建批次实时状态与恢复控制</h2>
+            <div class="card-sub">直接读取 builds.sqlite3，展示各状态真实计数、中断恢复状态与失败过滤。</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <select id="batch-select" style="width:320px" onchange="loadSelectedBatch()"></select>
+            <button class="btn btn-ok btn-sm" id="btn-resume-batch" onclick="resumeSelectedBatch()">续跑恢复 (P-TASK-11)</button>
+            <button class="btn btn-warn btn-sm" id="btn-retry-batch" onclick="retrySelectedBatch()">重试失败任务 (P-TASK-10)</button>
+            <button class="btn btn-sm" id="btn-register-batch" onclick="registerSelectedBatch()">注册最新产物到版本库</button>
+          </div>
+        </div>
+
+        <div id="batch-recovery-banner"></div>
+
+        <div class="kpi-row" id="batch-kpis">
+          <div class="kpi"><div class="kpi-label">有效任务总数</div><div class="kpi-val" id="bk-total">0</div></div>
+          <div class="kpi"><div class="kpi-label">completed</div><div class="kpi-val ok" id="bk-completed">0</div></div>
+          <div class="kpi"><div class="kpi-label">pending</div><div class="kpi-val warn" id="bk-pending">0</div></div>
+          <div class="kpi"><div class="kpi-label">running</div><div class="kpi-val" id="bk-running">0</div></div>
+          <div class="kpi"><div class="kpi-label">error (构建失败)</div><div class="kpi-val err" id="bk-error">0</div></div>
+          <div class="kpi"><div class="kpi-label">导入异常行</div><div class="kpi-val err" id="bk-import-err">0</div></div>
+        </div>
+
+        <div class="filter-pills">
+          <button class="pill-btn active" data-bfilter="all" onclick="setBatchFilter('all')">全部任务</button>
+          <button class="pill-btn" data-bfilter="completed" onclick="setBatchFilter('completed')">completed</button>
+          <button class="pill-btn" data-bfilter="pending" onclick="setBatchFilter('pending')">pending</button>
+          <button class="pill-btn" data-bfilter="error" onclick="setBatchFilter('error')">仅看失败任务 (error)</button>
+          <button class="pill-btn" data-bfilter="failures" onclick="setBatchFilter('failures')">失败与异常汇总 (P-TASK-06)</button>
+        </div>
+
+        <div id="batch-import-errors-wrap" style="display:none;margin-bottom:14px">
+          <h3 style="margin:0 0 6px;font-size:14px;color:var(--err)">批次导入异常记录</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>行号</th><th>错误码</th><th>具体原因</th></tr></thead>
+              <tbody id="batch-import-errors-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>行号</th>
+                <th>规则</th>
+                <th>状态</th>
+                <th>Job ID / 产物版本</th>
+                <th>尝试历史 (Attempts)</th>
+                <th>错误码与原因</th>
+              </tr>
+            </thead>
+            <tbody id="batch-jobs-tbody">
+              <tr><td colspan="6" style="color:var(--muted)">暂无构建批次，请先执行单条或批量构建。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: 审核证据 ==================== -->
+    <section id="view-evidence" class="view">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">运行审核 / 导入已有预测结果</h2>
+            <div class="card-sub">运行真实 infer 默认绑定版本库当前活动版本（验证 P-TASK-13 激活 / P-TASK-14 回滚）；也支持导入现有预测用于证据核验与导出。</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="infer-input-path">审核任务输入 JSONL 路径</label>
+            <input type="text" id="infer-input-path" placeholder="/绝对路径/audit_inputs.jsonl" />
+          </div>
+          <div class="field">
+            <label for="infer-artifacts-path">产物目录（留空则绑定版本库当前活动版本）</label>
+            <input type="text" id="infer-artifacts-path" placeholder="留空 = 使用当前活动版本快照" />
+          </div>
+          <div class="field compact" style="min-width:160px">
+            <label for="infer-label">运行标签（可选）</label>
+            <input type="text" id="infer-label" placeholder="如 baseline / candidate" />
+          </div>
+          <button class="btn btn-primary" onclick="runInfer()">执行真实审核 (infer)</button>
+        </div>
+        <div class="form-row" style="margin-bottom:0">
+          <div class="field">
+            <label for="import-pred-path">或导入已有 predictions.jsonl 路径（配合上方输入路径）</label>
+            <input type="text" id="import-pred-path" placeholder="/绝对路径/predictions.jsonl" />
+          </div>
+          <button class="btn" onclick="importAuditRun()">导入结果并查看证据</button>
+        </div>
+      </div>
+
+      <div class="card" id="card-evidence-viewer">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">审核结果可解释性与证据定位（P-TASK-07 / 08 / 12 &amp; P-UX-02）</h2>
+            <div class="card-sub">同一审核结果同屏呈现：规则 ID/版本、规则原文、结论与理由、材料/源页与区域定位、执行产物版本与哈希。</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <select id="run-select" style="width:320px" onchange="loadSelectedRun()"></select>
+            <button class="btn btn-sm" onclick="exportSelectedRun('jsonl')">导出 JSONL</button>
+            <button class="btn btn-sm" onclick="exportSelectedRun('csv')">导出 CSV</button>
+            <button class="btn btn-sm" onclick="exportSelectedRun('json')">导出 JSON</button>
+          </div>
+        </div>
+
+        <div class="grid-evidence">
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px" id="run-meta-summary">请选择或运行一次审核任务。</div>
+            <div class="unit-list" id="unit-list"></div>
+          </div>
+
+          <div id="unit-detail-pane">
+            <div style="color:var(--muted);padding:30px;text-align:center;border:1px dashed var(--border);border-radius:8px">
+              请从左侧选择一个审核单元，查看五项可解释信息与原图区域定位。
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: 版本比较 ==================== -->
+    <section id="view-versions" class="view">
+      <div class="card" id="card-version-manage">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">版本快照注册、候选激活与回滚（P-TASK-13 / P-TASK-14）</h2>
+            <div class="card-sub">全部操作调用真实 version SQLite 版本库；激活与回滚附带 --expected-active 防并发覆盖，历史事件永久留痕。</div>
+          </div>
+          <button class="btn btn-sm" onclick="loadVersions()">刷新版本库</button>
+        </div>
+
+        <div id="versions-active-banner" class="feedback-box info" style="margin-bottom:12px">
+          <div class="feedback-title"><span>当前活动版本指针</span></div>
+          <div class="mono" id="ver-active-display">尚未激活版本</div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="reg-build-run">从已有构建导出注册</label>
+            <select id="reg-build-run"></select>
+          </div>
+          <div class="field">
+            <label for="reg-artifacts-path">或指定外部产物目录路径</label>
+            <input type="text" id="reg-artifacts-path" placeholder="/绝对路径/artifacts_dir" />
+          </div>
+          <div class="field compact" style="min-width:150px">
+            <label for="reg-label">版本标签</label>
+            <input type="text" id="reg-label" placeholder="如 baseline / candidate" />
+          </div>
+          <button class="btn btn-primary" onclick="registerVersion()">注册快照</button>
+        </div>
+
+        <div class="table-wrap" style="margin-top:10px">
+          <table>
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>标签</th>
+                <th>产物根 SHA-256</th>
+                <th>规则数</th>
+                <th>操作（P-TASK-13 / 14）</th>
+              </tr>
+            </thead>
+            <tbody id="versions-tbody">
+              <tr><td colspan="5" style="color:var(--muted)">版本库暂无已注册快照。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="card-version-rollback">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">快速回滚与版本切换历史（P-TASK-14）</h2>
+            <div class="card-sub">显式选择目标基线版本 SHA-256，校验当前活动指针后原子回滚并写入历史事件。</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="rollback-target-select">选择回滚目标版本（基线）</label>
+            <select id="rollback-target-select"></select>
+          </div>
+          <button class="btn btn-warn" onclick="rollbackSelectedVersion()">回滚到选定基线版本</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>事件 ID</th><th>动作</th><th>原活动 SHA-256</th><th>新活动 SHA-256</th><th>时间</th></tr>
+            </thead>
+            <tbody id="version-history-tbody">
+              <tr><td colspan="5" style="color:var(--muted)">暂无切换历史。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="card-comparison">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">标准评估与版本结果对比（P-TASK-09 / P-TASK-12）</h2>
+            <div class="card-sub">通过真实 evaluate 命令调用标准 quality 比较器，输出新增错误 / 修复 / 未变化及完整官方指标。</div>
+          </div>
+        </div>
+        <div id="eval-error-slot"></div>
+        <div class="form-row">
+          <div class="field">
+            <label for="eval-candidate-run">待评估 / 候选审核运行</label>
+            <select id="eval-candidate-run"></select>
+          </div>
+          <div class="field">
+            <label for="eval-baseline-run">基线审核运行（用于对比 fixed / new_error / unchanged）</label>
+            <select id="eval-baseline-run"></select>
+          </div>
+          <div class="field">
+            <label for="eval-references-path">参考标签 JSONL 路径（仅进独立评估进程）</label>
+            <input type="text" id="eval-references-path" placeholder="/绝对路径/audit_gold.jsonl" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label>选择执行插件</label>
+            <div class="checkbox-group" id="eval-plugins-checkboxes"></div>
+          </div>
+          <button class="btn btn-primary" onclick="runEvaluation()">运行标准评估与版本对比</button>
+        </div>
+
+        <div class="form-row" style="margin-top:12px">
+          <div class="field">
+            <label for="eval-history-select">历史评估记录</label>
+            <select id="eval-history-select" onchange="loadSelectedEvaluation()"></select>
+          </div>
+          <button class="btn btn-sm" onclick="exportSelectedEvaluation('json')">导出评估报告 JSON</button>
+          <button class="btn btn-sm" onclick="exportSelectedEvaluation('csv')">导出逐单元对比 CSV</button>
+        </div>
+
+        <div id="eval-detail-area"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 5: 插件配置 ==================== -->
+    <section id="view-plugins" class="view">
+      <div id="plugins-error-slot"></div>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">评估插件注册与开关配置（P-TASK-15 &amp; P-UX-03）</h2>
+            <div class="card-sub">禁用插件不拉起子进程（调用次数为 0），其他健康插件继续产出报告；失败插件独立报错且不破坏原始审核输出。配置持久化于工作区插件目录。</div>
+          </div>
+          <button class="btn btn-sm" onclick="loadPlugins()">刷新插件清单</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
+          工作区插件目录：<code class="mono" id="plugins-dir-path"></code>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>插件 ID</th>
+                <th>版本</th>
+                <th>Schema 版本</th>
+                <th>入口</th>
+                <th>状态</th>
+                <th>最近运行结果</th>
+                <th>配置操作</th>
+              </tr>
+            </thead>
+            <tbody id="plugins-tbody">
+              <tr><td colspan="7" style="color:var(--muted)">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Rule Original Text Modal (P-TASK-08) -->
+  <div class="modal-backdrop" id="rule-modal" onclick="if(event.target===this) closeRuleModal()">
+    <div class="modal">
+      <div class="card-header">
+        <h2 class="card-title" id="rule-modal-title">规则原文追溯</h2>
+        <button class="btn btn-sm" onclick="closeRuleModal()">关闭</button>
+      </div>
+      <div id="rule-modal-body"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = {
+      overview: null,
+      rules: [],
+      importBatches: [],
+      builds: { batches: [], runs: [] },
+      currentBatchId: null,
+      currentBatchDetail: null,
+      batchFilter: "all",
+      runs: [],
+      currentRunId: null,
+      currentUnits: [],
+      currentUnitDetail: null,
+      selectedEvidenceIdx: 0,
+      versions: { active_sha256: null, versions: [], history: [] },
+      plugins: [],
+      evaluations: [],
+      currentEvalId: null,
+      currentEvalDetail: null,
+      comparisonFilter: "all",
+    };
+
+    function esc(v) {
+      if (v === null || v === undefined) return "";
+      return String(v)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function shortSha(s) {
+      if (!s) return "-";
+      return s.length > 16 ? s.slice(0, 14) + "…" : s;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 3600);
+    }
+
+    async function api(url, opts = {}) {
+      const init = { headers: { "Content-Type": "application/json" }, ...opts };
+      if (init.body && typeof init.body !== "string") init.body = JSON.stringify(init.body);
+      const res = await fetch(url, init);
+      const data = await res.json();
+      if (!res.ok) {
+        const err = data.error || { target: url, code: "http_" + res.status, reason: "请求失败", next_actions: [] };
+        throw err;
+      }
+      return data;
+    }
+
+    function switchView(name) {
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      document.querySelectorAll(".navtab").forEach(b => b.classList.remove("active"));
+      const panel = document.getElementById("view-" + name);
+      if (panel) panel.classList.add("active");
+      const btn = document.querySelector(`.navtab[data-view="${name}"]`);
+      if (btn) btn.classList.add("active");
+    }
+
+    function jumpEntry(viewName, cardId) {
+      switchView(viewName);
+      const card = document.getElementById(cardId);
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "start" });
+        card.classList.add("highlight");
+        setTimeout(() => card.classList.remove("highlight"), 1400);
+      }
+    }
+
+    // Unified P-UX-03 Error Feedback Renderer
+    function renderFeedbackBox(slotId, fb, handlers = {}) {
+      const slot = document.getElementById(slotId);
+      if (!slot) return;
+      if (!fb) { slot.innerHTML = ""; return; }
+      const list = Array.isArray(fb) ? fb : [fb];
+      slot.innerHTML = list.map((item, idx) => {
+        const actionsHtml = (item.next_actions || []).map((a, aIdx) =>
+          `<button class="btn btn-sm" onclick="handleFeedbackAction('${esc(slotId)}', ${idx}, ${aIdx})">${esc(a.label)}</button>`
+        ).join("");
+        return `
+          <div class="feedback-box">
+            <div class="feedback-title">
+              <span>操作异常反馈（${esc(item.code || "error")}）</span>
+              <button class="btn btn-sm" onclick="document.getElementById('${esc(slotId)}').innerHTML=''">关闭提示</button>
+            </div>
+            <div class="feedback-grid">
+              <div class="feedback-key">失败对象</div><div>${esc(item.target)}</div>
+              <div class="feedback-key">原因</div><div>${esc(item.reason)}</div>
+              <div class="feedback-key">可继续操作</div>
+              <div class="feedback-actions">${actionsHtml || '<span style="color:var(--muted)">修正参数后重试</span>'}</div>
+            </div>
+          </div>`;
+      }).join("");
+      renderFeedbackBox._store = renderFeedbackBox._store || {};
+      renderFeedbackBox._store[slotId] = { list, handlers };
+    }
+
+    function handleFeedbackAction(slotId, itemIdx, actionIdx) {
+      const entry = (renderFeedbackBox._store || {})[slotId];
+      if (!entry) return;
+      const item = entry.list[itemIdx];
+      const act = (item.next_actions || [])[actionIdx];
+      if (!act) return;
+      const fn = entry.handlers[act.action];
+      if (fn) { fn(act, item); return; }
+      if (act.action === "focus_import" || act.action === "retry_import") jumpEntry("rules", "card-rule-import");
+      else if (act.action === "view_valid_rules") document.getElementById("rules-tbody").scrollIntoView({ behavior: "smooth" });
+      else if (act.action === "build_valid_rules") jumpEntry("builds", "card-batch-build");
+      else if (act.action === "filter_failures") { setBatchFilter("failures"); }
+      else if (act.action === "retry_failed" && act.batch_id) { state.currentBatchId = act.batch_id; retrySelectedBatch(); }
+      else if (act.action === "resume_batch" && act.batch_id) { state.currentBatchId = act.batch_id; resumeSelectedBatch(); }
+      else if (act.action === "disable_plugin" && act.plugin_id) { togglePlugin(act.plugin_id, false); }
+      else if (act.action === "rerun_healthy") { rerunWithHealthyPlugins(act.plugins || []); }
+      else if (act.action === "goto_versions") jumpEntry("versions", "card-version-manage");
+    }
+
+    // ==================== Rules ====================
+    async function loadRules() {
+      const data = await api("/api/rules");
+      state.rules = data.rules || [];
+      state.importBatches = data.import_batches || [];
+      document.getElementById("kpi-unique-rules").textContent = data.unique_rule_ids_count;
+      document.getElementById("kpi-active-rules").textContent = data.active_rule_count;
+      document.getElementById("kpi-import-batches").textContent = state.importBatches.length;
+      document.getElementById("kpi-last-import-errors").textContent =
+        state.importBatches.length ? state.importBatches[0].error_count : 0;
+      document.getElementById("tab-count-rules").textContent = data.active_rule_count;
+      renderRulesTable();
+      renderImportBatches();
+      populateSingleRuleSelect();
+    }
+
+    function renderRulesTable() {
+      const q = (document.getElementById("rule-search").value || "").trim().toLowerCase();
+      const filtered = state.rules.filter(r =>
+        !q || r.rule_id.toLowerCase().includes(q) || r.title.toLowerCase().includes(q) ||
+        r.rule_text.toLowerCase().includes(q) || r.rule_family.toLowerCase().includes(q)
+      );
+      const tbody = document.getElementById("rules-tbody");
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">暂无匹配的规则记录。</td></tr>';
+        return;
+      }
+      tbody.innerHTML = filtered.map(r => `
+        <tr>
+          <td><strong>${esc(r.rule_id)}</strong></td>
+          <td><span class="badge badge-info">${esc(r.rule_version)}</span></td>
+          <td>${esc(r.title || "-")} <div style="font-size:11px;color:var(--muted)">${esc(r.rule_family_id)} ${esc(r.rule_family)}</div></td>
+          <td style="max-width:360px">${esc(r.rule_text.slice(0, 90))}${r.rule_text.length > 90 ? "…" : ""}</td>
+          <td class="mono">${esc(shortSha(r.rule_text_sha256))}</td>
+          <td style="white-space:nowrap">
+            <button class="btn btn-sm" onclick="openRuleModal('${esc(r.rule_id)}','${esc(r.rule_version)}')">查看原文</button>
+            <button class="btn btn-sm btn-primary" onclick="quickSingleBuild('${esc(r.rule_id)}','${esc(r.rule_version)}')">单条构建</button>
+          </td>
+        </tr>`).join("");
+    }
+
+    function renderImportBatches() {
+      const tbody = document.getElementById("import-batches-tbody");
+      if (!state.importBatches.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">暂无导入记录。</td></tr>';
+        return;
+      }
+      tbody.innerHTML = state.importBatches.map(b => {
+        const errDetail = (b.errors || []).length
+          ? `<span class="badge badge-err">${b.error_count} 行异常</span>` +
+            `<div style="margin-top:4px;font-size:12px">` +
+            b.errors.map(e => `<div>第 <strong>${e.line}</strong> 行 [<code>${esc(e.code)}</code>]: ${esc(e.detail)}</div>`).join("") +
+            `</div>`
+          : '<span class="badge badge-ok">0 异常</span>';
+        return `
+          <tr>
+            <td class="mono">${esc(b.import_id)}</td>
+            <td>${esc(b.source_name)}</td>
+            <td class="mono">${b.total_lines}</td>
+            <td class="mono">${b.valid_count} / +${b.inserted_count} / =${b.unchanged_count} / ~${b.updated_count}</td>
+            <td>${errDetail}</td>
+            <td class="mono">${esc(b.created_at.slice(0, 19))}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    function populateSingleRuleSelect() {
+      const sel = document.getElementById("single-rule-select");
+      const prev = sel.value;
+      if (!state.rules.length) {
+        sel.innerHTML = '<option value="">请先导入规则</option>';
+        return;
+      }
+      sel.innerHTML = state.rules.map(r =>
+        `<option value="${esc(r.rule_id)}@${esc(r.rule_version)}">${esc(r.rule_id)}@${esc(r.rule_version)} — ${esc(r.title || r.rule_text.slice(0, 28))}</option>`
+      ).join("");
+      if (prev && state.rules.some(r => `${r.rule_id}@${r.rule_version}` === prev)) sel.value = prev;
+    }
+
+    async function submitRuleImport() {
+      const fileInput = document.getElementById("import-rules-file");
+      const textVal = document.getElementById("import-rules-text").value;
+      const pathVal = document.getElementById("import-rules-path").value.trim();
+      const body = {};
+      if (textVal.trim()) {
+        body.rules_jsonl = textVal;
+        body.source_name = "pasted_rules.jsonl";
+      } else if (fileInput.files && fileInput.files[0]) {
+        body.rules_jsonl = await fileInput.files[0].text();
+        body.source_name = fileInput.files[0].name;
+      } else if (pathVal) {
+        body.rules_path = pathVal;
+      } else {
+        renderFeedbackBox("rules-error-slot", {
+          target: "规则导入",
+          code: "missing_rules_input",
+          reason: "请填写 JSONL 路径、上传文件或粘贴 JSONL 内容。",
+          next_actions: [{ action: "focus_import", label: "选择规则文件" }],
+        });
+        return;
+      }
+      try {
+        const res = await api("/api/rules/import", { method: "POST", body });
+        if (res.error_feedback) {
+          renderFeedbackBox("rules-error-slot", res.error_feedback);
+        } else {
+          renderFeedbackBox("rules-error-slot", null);
+        }
+        showToast(`导入完成：有效 ${res.valid_count} 条，当前唯一活动规则 ${res.active_rule_count} 条，异常 ${res.error_count} 行`);
+        document.getElementById("import-rules-text").value = "";
+        fileInput.value = "";
+        await loadRules();
+        await loadOverview();
+      } catch (err) {
+        renderFeedbackBox("rules-error-slot", err);
+      }
+    }
+
+    async function openRuleModal(ruleId, ruleVersion) {
+      try {
+        const d = await api(`/api/rules/${encodeURIComponent(ruleId)}/${encodeURIComponent(ruleVersion)}`);
+        document.getElementById("rule-modal-title").textContent = `规则原文追溯：${d.rule_id} @ ${d.rule_version}`;
+        document.getElementById("rule-modal-body").innerHTML = `
+          <div style="margin-bottom:10px">
+            <span class="badge badge-info">${esc(d.rule_id)}@${esc(d.rule_version)}</span>
+            <strong style="margin-left:8px">${esc(d.title || "")}</strong>
+            <div class="mono" style="margin-top:6px;color:var(--muted)">原文 SHA-256: ${esc(d.rule_text_sha256)}</div>
+            <div class="mono" style="color:var(--muted)">导入批次: ${esc(d.source_import_id)} | 更新时间: ${esc(d.updated_at)}</div>
+          </div>
+          <label>完整规则原文</label>
+          <div class="rule-text-box" style="max-height:320px;margin-top:4px">${esc(d.rule_text)}</div>
+          <div style="margin-top:12px">
+            <label>已构建任务 (${(d.built_jobs || []).length})</label>
+            <div class="mono" style="margin-top:4px">${(d.built_jobs || []).map(j => `${j.job_id} (${j.status})`).join("<br/>") || "尚未构建"}</div>
+          </div>`;
+        document.getElementById("rule-modal").classList.add("open");
+      } catch (err) {
+        showToast("读取规则失败: " + (err.reason || err));
+      }
+    }
+    function closeRuleModal() { document.getElementById("rule-modal").classList.remove("open"); }
+
+    function quickSingleBuild(ruleId, ruleVersion) {
+      switchView("builds");
+      const sel = document.getElementById("single-rule-select");
+      sel.value = `${ruleId}@${ruleVersion}`;
+      runSingleBuild();
+    }
+
+    // ==================== Builds ====================
+    async function loadBuilds() {
+      const data = await api("/api/builds");
+      state.builds = data;
+      document.getElementById("tab-count-builds").textContent = (data.batches || []).length;
+      const sel = document.getElementById("batch-select");
+      const prev = state.currentBatchId || sel.value;
+      if (!data.batches.length) {
+        sel.innerHTML = '<option value="">暂无构建批次</option>';
+        state.currentBatchId = null;
+        renderBatchDetail(null);
+      } else {
+        sel.innerHTML = data.batches.map(b =>
+          `<option value="${esc(b.batch_id)}">${esc(b.source_label)} — ${b.counts.completed}/${b.total} (${b.complete ? "完成" : "未完成/有异常"})</option>`
+        ).join("");
+        state.currentBatchId = data.batches.some(b => b.batch_id === prev) ? prev : data.batches[0].batch_id;
+        sel.value = state.currentBatchId;
+        await loadSelectedBatch();
+      }
+      populateRegisterBuildRunSelect();
+    }
+
+    function populateRegisterBuildRunSelect() {
+      const sel = document.getElementById("reg-build-run");
+      const validRuns = (state.builds.runs || []).filter(r => r.artifact_root_sha256);
+      if (!validRuns.length) {
+        sel.innerHTML = '<option value="">暂无可注册的构建产物</option>';
+        return;
+      }
+      sel.innerHTML = '<option value="">-- 选择构建导出 --</option>' + validRuns.map(r =>
+        `<option value="${esc(r.run_id)}">${esc(r.run_id)} (${esc(r.mode)}, ${r.counts.completed || 0} 条, ${esc(shortSha(r.artifact_root_sha256))})</option>`
+      ).join("");
+    }
+
+    async function runSingleBuild() {
+      const val = document.getElementById("single-rule-select").value;
+      if (!val || !val.includes("@")) {
+        showToast("请先导入并选择一条规则");
+        return;
+      }
+      const [rule_id, rule_version] = val.split("@");
+      const config_path = document.getElementById("single-config-path").value.trim() || null;
+      const auto_register = document.getElementById("single-auto-register").checked;
+      try {
+        const res = await api("/api/builds/single", {
+          method: "POST",
+          body: { rule_id, rule_version, config_path, auto_register },
+        });
+        if (res.error_feedback) renderFeedbackBox("builds-error-slot", res.error_feedback);
+        else renderFeedbackBox("builds-error-slot", null);
+        document.getElementById("single-build-result").innerHTML = `
+          <div class="feedback-box ${res.status === "completed" ? "info" : ""}" style="margin-bottom:0">
+            <div class="feedback-title"><span>单条构建结果：${esc(res.rule_key)} (${esc(res.status)})</span></div>
+            <div class="mono">
+              Run ID: ${esc(res.run_id)} | 进程 PID: ${esc(res.process_pid)}<br/>
+              Job ID: ${esc(res.job_id || "-")} | Attempt ID: ${esc(res.attempt_id || "-")}<br/>
+              产物版本: ${esc(res.artifact_version || "-")}<br/>
+              导出目录: ${esc(res.export_dir)}
+            </div>
+          </div>`;
+        if (res.batch_id) state.currentBatchId = res.batch_id;
+        showToast(`单条构建 ${res.rule_key} ${res.status} (PID ${res.process_pid})`);
+        await loadBuilds();
+        if (auto_register) await loadVersions();
+      } catch (err) {
+        renderFeedbackBox("builds-error-slot", err);
+      }
+    }
+
+    async function runBatchBuild() {
+      const rules_path = document.getElementById("batch-rules-path").value.trim() || null;
+      const config_path = document.getElementById("batch-config-path").value.trim() || null;
+      const limitStr = document.getElementById("batch-limit").value.trim();
+      const limit = limitStr ? parseInt(limitStr, 10) : null;
+      try {
+        const res = await api("/api/builds/batch", {
+          method: "POST",
+          body: { source: rules_path ? "path" : "registry", rules_path, config_path, limit },
+        });
+        if (res.error_feedback) renderFeedbackBox("builds-error-slot", res.error_feedback);
+        else renderFeedbackBox("builds-error-slot", null);
+        if (res.batch_id) state.currentBatchId = res.batch_id;
+        showToast(`批量构建已执行：completed=${res.counts.completed || 0}, pending=${res.counts.pending || 0}, error=${res.counts.error || 0}`);
+        await loadBuilds();
+      } catch (err) {
+        renderFeedbackBox("builds-error-slot", err);
+      }
+    }
+
+    async function loadSelectedBatch() {
+      const bid = document.getElementById("batch-select").value || state.currentBatchId;
+      state.currentBatchId = bid || null;
+      if (!bid) { renderBatchDetail(null); return; }
+      const detail = await api(`/api/builds/${encodeURIComponent(bid)}`);
+      state.currentBatchDetail = detail;
+      renderBatchDetail(detail);
+    }
+
+    function setBatchFilter(f) {
+      state.batchFilter = f;
+      document.querySelectorAll("[data-bfilter]").forEach(btn => {
+        btn.classList.toggle("active", btn.getAttribute("data-bfilter") === f);
+      });
+      renderBatchDetail(state.currentBatchDetail);
+    }
+
+    function renderBatchDetail(d) {
+      if (!d) {
+        ["bk-total","bk-completed","bk-pending","bk-running","bk-error","bk-import-err"].forEach(id => {
+          document.getElementById(id).textContent = "0";
+        });
+        document.getElementById("batch-recovery-banner").innerHTML = "";
+        document.getElementById("batch-import-errors-wrap").style.display = "none";
+        document.getElementById("batch-jobs-tbody").innerHTML = '<tr><td colspan="6" style="color:var(--muted)">暂无构建任务。</td></tr>';
+        return;
+      }
+      document.getElementById("bk-total").textContent = d.total;
+      document.getElementById("bk-completed").textContent = d.counts.completed || 0;
+      document.getElementById("bk-pending").textContent = d.counts.pending || 0;
+      document.getElementById("bk-running").textContent = d.counts.running || 0;
+      document.getElementById("bk-error").textContent = d.counts.error || 0;
+      document.getElementById("bk-import-err").textContent = (d.import_errors || []).length;
+
+      const rec = d.recovery || {};
+      const bannerSlot = document.getElementById("batch-recovery-banner");
+      if (rec.needs_resume || rec.has_interrupted_attempts) {
+        bannerSlot.innerHTML = `
+          <div class="feedback-box warn">
+            <div class="feedback-title"><span>检测到未完成 / 中断恢复状态（P-TASK-11）</span></div>
+            <div>已完成并缓存保留 <strong>${rec.completed_count}</strong> 条，待续跑 <strong>${rec.pending_count}</strong> 条，遗留运行/中断尝试 <strong>${rec.running_attempts + rec.interrupted_attempts}</strong> 次。点击“续跑恢复”将复用全部已完成产物并继续剩余任务。</div>
+          </div>`;
+      } else {
+        bannerSlot.innerHTML = "";
+      }
+
+      if (d.error_feedback) renderFeedbackBox("builds-error-slot", d.error_feedback);
+
+      const showImportErrs = (d.import_errors || []).length > 0 && (state.batchFilter === "all" || state.batchFilter === "failures");
+      document.getElementById("batch-import-errors-wrap").style.display = showImportErrs ? "block" : "none";
+      if (showImportErrs) {
+        document.getElementById("batch-import-errors-tbody").innerHTML = d.import_errors.map(e =>
+          `<tr><td class="mono">第 ${e.line} 行</td><td><span class="badge badge-err">${esc(e.code)}</span></td><td>${esc(e.detail)}</td></tr>`
+        ).join("");
+      }
+
+      let jobs = d.jobs || [];
+      if (state.batchFilter === "failures") jobs = jobs.filter(j => j.status === "error");
+      else if (state.batchFilter !== "all") jobs = jobs.filter(j => j.status === state.batchFilter);
+
+      const tbody = document.getElementById("batch-jobs-tbody");
+      if (!jobs.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">当前筛选条件下无任务记录。</td></tr>';
+        return;
+      }
+      tbody.innerHTML = jobs.map(j => {
+        const cls = j.status === "completed" ? "badge-ok" : j.status === "error" ? "badge-err" : "badge-warn";
+        const attText = (j.attempts || []).map((a, i) =>
+          `#${i + 1} ${a.status}${a.code ? "(" + a.code + ")" : ""} [${a.attempt_id.slice(0, 8)}]`
+        ).join("<br/>");
+        return `
+          <tr>
+            <td class="mono">${j.line}</td>
+            <td><strong>${esc(j.rule_id)}</strong>@${esc(j.rule_version)}</td>
+            <td><span class="badge ${cls}">${esc(j.status)}</span></td>
+            <td class="mono">${esc(shortSha(j.job_id))}</td>
+            <td class="mono">${attText || "-"}</td>
+            <td>${j.error_code ? `<span class="badge badge-err">${esc(j.error_code)}</span> ${esc(j.error_detail || "")}` : "-"}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function resumeSelectedBatch() {
+      if (!state.currentBatchId) { showToast("请先选择一个构建批次"); return; }
+      try {
+        const res = await api(`/api/builds/${encodeURIComponent(state.currentBatchId)}/resume`, { method: "POST", body: {} });
+        const rec = res.recovery || {};
+        showToast(`续跑完成：复用 ${rec.reused || 0} 条，新建 ${rec.attempted || 0} 条，保留已完成 ${rec.preserved_completed || 0} 条`);
+        await loadBuilds();
+      } catch (err) { renderFeedbackBox("builds-error-slot", err); }
+    }
+
+    async function retrySelectedBatch() {
+      if (!state.currentBatchId) { showToast("请先选择一个构建批次"); return; }
+      try {
+        const res = await api(`/api/builds/${encodeURIComponent(state.currentBatchId)}/retry`, { method: "POST", body: {} });
+        showToast(`失败重试完成：本次重试 ${res.run?.attempted || 0} 条，复用 ${res.run?.reused || 0} 条`);
+        await loadBuilds();
+      } catch (err) { renderFeedbackBox("builds-error-slot", err); }
+    }
+
+    async function registerSelectedBatch() {
+      if (!state.currentBatchId) { showToast("请先选择一个构建批次"); return; }
+      const b = (state.builds.batches || []).find(x => x.batch_id === state.currentBatchId);
+      if (!b || !b.latest_run_id || !b.latest_artifact_root_sha256) {
+        showToast("当前批次尚无可注册的导出产物");
+        return;
+      }
+      try {
+        const res = await api("/api/versions/register", {
+          method: "POST",
+          body: { build_run_id: b.latest_run_id, label: b.source_label },
+        });
+        showToast(`已注册快照 ${shortSha(res.sha256)} (${res.rule_count} 条规则)`);
+        await loadVersions();
+      } catch (err) { showToast("注册失败: " + (err.reason || err)); }
+    }
+
+    // ==================== Runs & Evidence (P-TASK-07 / 08 / 12 & P-UX-02) ====================
+    async function loadRuns() {
+      const data = await api("/api/runs");
+      state.runs = data.runs || [];
+      document.getElementById("tab-count-runs").textContent = state.runs.length;
+      const sel = document.getElementById("run-select");
+      const prev = state.currentRunId || sel.value;
+      const opts = state.runs.map(r =>
+        `<option value="${esc(r.run_id)}">${esc(r.label)} — ${r.prediction_count}/${r.unit_count} (${esc(shortSha(r.active_root_sha256))})</option>`
+      ).join("");
+      sel.innerHTML = opts || '<option value="">暂无审核运行</option>';
+
+      const candSel = document.getElementById("eval-candidate-run");
+      const baseSel = document.getElementById("eval-baseline-run");
+      candSel.innerHTML = '<option value="">-- 选择候选/待评运行 --</option>' + opts;
+      baseSel.innerHTML = '<option value="">（无基线，仅单次评估）</option>' + opts;
+
+      if (state.runs.length) {
+        state.currentRunId = state.runs.some(r => r.run_id === prev) ? prev : state.runs[0].run_id;
+        sel.value = state.currentRunId;
+        await loadSelectedRun();
+      } else {
+        document.getElementById("unit-list").innerHTML = "";
+      }
+    }
+
+    async function runInfer() {
+      const input_path = document.getElementById("infer-input-path").value.trim();
+      const artifacts_path = document.getElementById("infer-artifacts-path").value.trim() || null;
+      const label = document.getElementById("infer-label").value.trim() || null;
+      if (!input_path) { showToast("请填写审核输入 JSONL 路径"); return; }
+      try {
+        const res = await api("/api/runs/infer", { method: "POST", body: { input_path, artifacts_path, label } });
+        state.currentRunId = res.run_id;
+        showToast(`审核完成：${res.prediction_count}/${res.unit_count} 条，绑定产物根哈希 ${shortSha(res.active_root_sha256)}`);
+        await loadRuns();
+      } catch (err) { showToast("审核运行失败: " + (err.reason || err)); }
+    }
+
+    async function importAuditRun() {
+      const input_path = document.getElementById("infer-input-path").value.trim();
+      const predictions_path = document.getElementById("import-pred-path").value.trim();
+      const artifacts_path = document.getElementById("infer-artifacts-path").value.trim() || null;
+      const label = document.getElementById("infer-label").value.trim() || null;
+      if (!input_path || !predictions_path) { showToast("请同时填写输入 JSONL 与 predictions.jsonl 路径"); return; }
+      try {
+        const res = await api("/api/runs/import", {
+          method: "POST",
+          body: { input_path, predictions_path, artifacts_path, label },
+        });
+        state.currentRunId = res.run_id;
+        showToast(`已导入 ${res.prediction_count} 条审核结果`);
+        await loadRuns();
+      } catch (err) { showToast("导入失败: " + (err.reason || err)); }
+    }
+
+    async function loadSelectedRun() {
+      const rid = document.getElementById("run-select").value || state.currentRunId;
+      state.currentRunId = rid || null;
+      if (!rid) return;
+      const data = await api(`/api/runs/${encodeURIComponent(rid)}/units`);
+      state.currentUnits = data.units || [];
+      const r = data.run;
+      document.getElementById("run-meta-summary").innerHTML =
+        `运行 <code class="mono">${esc(r.run_id)}</code> | 活动根哈希 <code class="mono">${esc(shortSha(r.active_root_sha256))}</code> | 单元 ${r.unit_count} 条`;
+      const list = document.getElementById("unit-list");
+      list.innerHTML = state.currentUnits.map((u, i) => {
+        const lcls = u.label === "pass" ? "badge-ok" : u.label === "reject" ? "badge-err" : u.label === "ambiguous" ? "badge-warn" : "badge-muted";
+        return `
+          <div class="unit-item ${i === 0 ? "active" : ""}" data-uid="${esc(u.audit_unit_id)}" onclick="selectUnit('${esc(u.audit_unit_id)}')">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <strong>${esc(u.rule_id)}@${esc(u.rule_version)}</strong>
+              <span class="badge ${lcls}">${esc(u.label || u.execution_status)}</span>
+            </div>
+            <div class="mono" style="color:var(--muted);margin-top:2px">${esc(u.audit_unit_id)}</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px">适用性: ${esc(u.applicability || "-")} | 证据: ${u.evidence_count} 条</div>
+          </div>`;
+      }).join("");
+      if (state.currentUnits.length) {
+        await selectUnit(state.currentUnits[0].audit_unit_id);
+      }
+    }
+
+    async function selectUnit(uid) {
+      if (!state.currentRunId) return;
+      document.querySelectorAll(".unit-item").forEach(el => {
+        el.classList.toggle("active", el.getAttribute("data-uid") === uid);
+      });
+      const detail = await api(`/api/runs/${encodeURIComponent(state.currentRunId)}/units/${encodeURIComponent(uid)}`);
+      state.currentUnitDetail = detail;
+      state.selectedEvidenceIdx = 0;
+      renderUnitDetail(detail);
+    }
+
+    function renderUnitDetail(d) {
+      const v = d.verdict || {};
+      const rs = d.rule_source || {};
+      const art = d.artifact || {};
+      const evs = d.evidence || [];
+      const lcls = v.label === "pass" ? "badge-ok" : v.label === "reject" ? "badge-err" : v.label === "ambiguous" ? "badge-warn" : "badge-muted";
+
+      const evRowsHtml = evs.length ? evs.map((ev, idx) => `
+        <div class="evidence-row ${idx === state.selectedEvidenceIdx ? "active" : ""}" onclick="selectEvidence(${idx})">
+          <div style="display:flex;justify-content:space-between;gap:6px;align-items:center">
+            <strong>#${ev.index} ${esc(ev.fact || "(无事实文本)")}</strong>
+            <span class="badge ${ev.page_match ? "badge-ok" : "badge-err"}">第 ${esc(ev.page_index)} 页 ${ev.page_match ? "✓" : "页码不匹配"}</span>
+          </div>
+          <div class="mono" style="color:var(--muted);margin-top:2px">
+            材料: ${esc(ev.material_id)} (${esc(ev.role || "-")}) | bbox: ${ev.bbox ? JSON.stringify(ev.bbox.map(x => Number(x.toFixed(3)))) : "无"}
+          </div>
+        </div>`).join("") : '<div style="color:var(--muted);font-size:13px">本单元无图像区域证据（可能为不适用、缺失或执行故障）。</div>';
+
+      const matButtonsHtml = (d.materials || []).map(m =>
+        `<button class="btn btn-sm" onclick="drawMaterialCanvas('${esc(m.material_id)}', ${m.page_index})">${esc(m.role || "材料")} (${esc(m.material_id.slice(0, 10))}… · 第${m.page_index}页)</button>`
+      ).join("");
+
+      document.getElementById("unit-detail-pane").innerHTML = `
+        <div class="explain-grid">
+          <div class="explain-block">
+            <div class="explain-label">① 指定规则 ID / 版本</div>
+            <div><strong>${esc(d.rule_id)}</strong> <span class="badge badge-info">v${esc(d.rule_version)}</span></div>
+            <div style="font-size:12px;color:var(--muted);margin-top:4px">${esc(rs.title || "")} | 审核基准日: ${esc(d.review_date || "-")}</div>
+          </div>
+
+          <div class="explain-block">
+            <div class="explain-label">③ 结论与具体理由</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px">
+              <span class="badge ${lcls}">label: ${esc(v.label || "null")}</span>
+              <span class="badge badge-muted">适用性: ${esc(v.applicability || "-")}</span>
+              <span class="badge badge-muted">${esc(v.execution_status || "-")}</span>
+            </div>
+            <div style="font-size:13px"><strong>${esc(v.reason_code || v.error_code || "")}</strong> ${esc(v.reason || "")}</div>
+          </div>
+
+          <div class="explain-block">
+            <div class="explain-label">⑤ 执行产物版本 / 哈希</div>
+            <div class="mono">artifact_version: ${esc(art.artifact_version || "-")}</div>
+            <div class="mono">artifact_sha256: ${esc(art.artifact_sha256 || "-")}</div>
+            <div class="mono">active_root_sha256: ${esc(art.active_root_sha256 || "-")}</div>
+            <div class="mono">trace_id: ${esc(art.trace_id || "-")}</div>
+          </div>
+        </div>
+
+        <div class="explain-block" style="margin-bottom:14px">
+          <div class="explain-label">② 所用规则原文追溯（P-TASK-08 · 来源：${esc(rs.source)}）</div>
+          <div class="mono" style="color:var(--muted);margin-bottom:4px">原文 SHA-256: ${esc(rs.rule_text_sha256 || "-")} | Policy SHA-256: ${esc(rs.policy_sha256 || "-")}</div>
+          <div class="rule-text-box">${esc(rs.rule_text || "（当前运行未绑定产物且规则库尚未导入该版本原文）")}</div>
+        </div>
+
+        <div class="explain-block">
+          <div class="explain-label">④ 材料 / 源页与可用区域定位（P-TASK-07）</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">${matButtonsHtml}</div>
+          <div class="grid-2" style="gap:12px">
+            <div>
+              <div style="font-size:12px;color:var(--muted);margin-bottom:6px" id="canvas-caption">原图与归一化 bbox 高亮</div>
+              <div class="canvas-stage">
+                <canvas id="evidence-canvas"></canvas>
+              </div>
+            </div>
+            <div>
+              <div style="font-size:12px;color:var(--muted);margin-bottom:6px">证据列表（点击自动切换对应材料与页码并高亮区域）</div>
+              ${evRowsHtml}
+              <details style="margin-top:10px">
+                <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开完整执行轨迹 (trace)</summary>
+                <pre class="json-pre">${esc(JSON.stringify(art.trace || {}, null, 2))}</pre>
+              </details>
+            </div>
+          </div>
+        </div>`;
+
+      if (evs.length) {
+        selectEvidence(0);
+      } else if ((d.materials || []).length) {
+        drawMaterialCanvas(d.materials[0].material_id, d.materials[0].page_index);
+      }
+    }
+
+    function selectEvidence(idx) {
+      state.selectedEvidenceIdx = idx;
+      const d = state.currentUnitDetail;
+      if (!d) return;
+      document.querySelectorAll(".evidence-row").forEach((el, i) => el.classList.toggle("active", i === idx));
+      const ev = (d.evidence || [])[idx];
+      if (ev) drawMaterialCanvas(ev.material_id, ev.page_index, idx);
+    }
+
+    function drawMaterialCanvas(materialId, pageIndex, highlightIdx = -1) {
+      const d = state.currentUnitDetail;
+      if (!d) return;
+      const mat = (d.materials || []).find(m => m.material_id === materialId);
+      const caption = document.getElementById("canvas-caption");
+      const canvas = document.getElementById("evidence-canvas");
+      if (!canvas || !mat) return;
+      caption.textContent = `材料 ${mat.material_id} (${mat.role || "-"}) · 第 ${pageIndex || mat.page_index} 页 · ${mat.relative_path}`;
+
+      const ctx = canvas.getContext("2d");
+      const img = new Image();
+      img.onload = () => {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        ctx.drawImage(img, 0, 0);
+        const matchingEvs = (d.evidence || []).map((ev, i) => ({ ev, i }))
+          .filter(x => x.ev.material_id === materialId && x.ev.page_index === (pageIndex || mat.page_index) && Array.isArray(x.ev.bbox) && x.ev.bbox.length === 4);
+        for (const { ev, i } of matchingEvs) {
+          const [x1, y1, x2, y2] = ev.bbox;
+          const rx = x1 * canvas.width;
+          const ry = y1 * canvas.height;
+          const rw = (x2 - x1) * canvas.width;
+          const rh = (y2 - y1) * canvas.height;
+          const isSel = i === highlightIdx;
+          ctx.lineWidth = isSel ? Math.max(4, canvas.width / 220) : Math.max(2, canvas.width / 420);
+          ctx.strokeStyle = isSel ? "#ff2e4c" : "#1f5eff";
+          ctx.fillStyle = isSel ? "rgba(255,46,76,0.16)" : "rgba(31,94,255,0.10)";
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeRect(rx, ry, rw, rh);
+          const tag = `#${ev.index}`;
+          ctx.font = `bold ${Math.max(14, Math.round(canvas.width / 48))}px sans-serif`;
+          const tw = ctx.measureText(tag).width + 10;
+          const th = Math.max(20, Math.round(canvas.width / 38));
+          ctx.fillStyle = isSel ? "#ff2e4c" : "#1f5eff";
+          ctx.fillRect(rx, Math.max(0, ry - th), tw, th);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(tag, rx + 5, Math.max(th - 5, ry - 5));
+        }
+      };
+      img.onerror = () => {
+        canvas.width = 480; canvas.height = 160;
+        ctx.fillStyle = "#1e293b"; ctx.fillRect(0, 0, 480, 160);
+        ctx.fillStyle = "#f8fafc"; ctx.font = "14px sans-serif";
+        ctx.fillText("无法渲染该材料预览（可能为非图像格式）", 24, 80);
+      };
+      img.src = mat.image_url;
+    }
+
+    function exportSelectedRun(fmt) {
+      if (!state.currentRunId) { showToast("请先选择一个审核运行"); return; }
+      window.location.href = `/api/runs/${encodeURIComponent(state.currentRunId)}/export?format=${encodeURIComponent(fmt)}`;
+    }
+
+    // ==================== Versions & Comparison ====================
+    async function loadVersions() {
+      const data = await api("/api/versions");
+      state.versions = data;
+      document.getElementById("tab-count-versions").textContent = (data.versions || []).length;
+      document.getElementById("hdr-active-sha").textContent = data.active_sha256 ? shortSha(data.active_sha256) : "未激活";
+      document.getElementById("ver-active-display").textContent = data.active_sha256 || "尚未激活版本";
+
+      const tbody = document.getElementById("versions-tbody");
+      if (!data.versions.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">版本库暂无已注册快照。</td></tr>';
+      } else {
+        tbody.innerHTML = data.versions.map(v => `
+          <tr class="${v.is_active ? "selected" : ""}">
+            <td>${v.is_active ? '<span class="badge badge-ok">当前活动</span>' : '<span class="badge badge-muted">历史/候选</span>'}</td>
+            <td><strong>${esc(v.label)}</strong></td>
+            <td class="mono">${esc(v.sha256)}</td>
+            <td class="mono">${v.rule_count}</td>
+            <td style="white-space:nowrap">
+              <button class="btn btn-sm btn-primary" ${v.is_active ? "disabled" : ""} onclick="activateVersion('${esc(v.sha256)}')">激活候选</button>
+              <button class="btn btn-sm btn-warn" ${v.is_active ? "disabled" : ""} onclick="rollbackVersion('${esc(v.sha256)}')">回滚到此版</button>
+            </td>
+          </tr>`).join("");
+      }
+
+      const rbSel = document.getElementById("rollback-target-select");
+      const nonActive = (data.versions || []).filter(v => !v.is_active);
+      rbSel.innerHTML = nonActive.length
+        ? nonActive.map(v => `<option value="${esc(v.sha256)}">${esc(v.label)} — ${esc(v.sha256)}</option>`).join("")
+        : '<option value="">无其他可回滚快照</option>';
+
+      const hbody = document.getElementById("version-history-tbody");
+      if (!(data.history || []).length) {
+        hbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无切换历史。</td></tr>';
+      } else {
+        hbody.innerHTML = data.history.slice().reverse().map(h => `
+          <tr>
+            <td class="mono">#${h.id}</td>
+            <td><span class="badge ${h.action === "rollback" ? "badge-warn" : "badge-info"}">${esc(h.action)}</span></td>
+            <td class="mono">${esc(shortSha(h.previous_sha256))}</td>
+            <td class="mono">${esc(shortSha(h.sha256))}</td>
+            <td class="mono">${esc(h.created_at)}</td>
+          </tr>`).join("");
+      }
+    }
+
+    async function registerVersion() {
+      const build_run_id = document.getElementById("reg-build-run").value || null;
+      const artifacts_path = document.getElementById("reg-artifacts-path").value.trim() || null;
+      const label = document.getElementById("reg-label").value.trim() || null;
+      if (!build_run_id && !artifacts_path) { showToast("请选择构建导出或填写产物目录路径"); return; }
+      try {
+        const res = await api("/api/versions/register", { method: "POST", body: { build_run_id, artifacts_path, label } });
+        showToast(`版本注册成功：${shortSha(res.sha256)}`);
+        document.getElementById("reg-label").value = "";
+        await loadVersions();
+      } catch (err) { showToast("注册失败: " + (err.reason || err)); }
+    }
+
+    async function activateVersion(sha256) {
+      try {
+        const body = { sha256 };
+        if (state.versions.active_sha256) body.expected_active = state.versions.active_sha256;
+        await api("/api/versions/activate", { method: "POST", body });
+        showToast(`已激活版本 ${shortSha(sha256)}，新推理将绑定该版本`);
+        await loadVersions();
+      } catch (err) { showToast("激活失败: " + (err.reason || err)); }
+    }
+
+    async function rollbackVersion(sha256) {
+      try {
+        const body = { sha256 };
+        if (state.versions.active_sha256) body.expected_active = state.versions.active_sha256;
+        await api("/api/versions/rollback", { method: "POST", body });
+        showToast(`已回滚至基线版本 ${shortSha(sha256)}`);
+        await loadVersions();
+      } catch (err) { showToast("回滚失败: " + (err.reason || err)); }
+    }
+
+    function rollbackSelectedVersion() {
+      const sha = document.getElementById("rollback-target-select").value;
+      if (!sha) { showToast("没有可回滚的目标版本"); return; }
+      rollbackVersion(sha);
+    }
+
+    // ==================== Plugins & Evaluations (P-TASK-09 / 15) ====================
+    async function loadPlugins() {
+      const data = await api("/api/plugins");
+      state.plugins = data.plugins || [];
+      document.getElementById("plugins-dir-path").textContent = data.plugin_dir;
+      document.getElementById("tab-count-plugins").textContent = `${state.plugins.filter(p => p.enabled).length}/${state.plugins.length}`;
+
+      const tbody = document.getElementById("plugins-tbody");
+      tbody.innerHTML = state.plugins.map(p => {
+        const last = p.last_run;
+        const lastHtml = !last ? '<span class="badge badge-muted">未运行</span>'
+          : last.status === "ok" ? '<span class="badge badge-ok">ok</span>'
+          : last.status === "disabled" ? '<span class="badge badge-muted">已跳过 (0 调用)</span>'
+          : `<span class="badge badge-err">${esc((last.errors[0] || {}).code || "error")}</span>`;
+        return `
+          <tr>
+            <td><strong>${esc(p.plugin_id)}</strong></td>
+            <td class="mono">${esc(p.plugin_version)}</td>
+            <td class="mono">${esc(p.input_schema_version)}</td>
+            <td class="mono">${esc(p.entrypoint)}</td>
+            <td>${p.enabled ? '<span class="badge badge-ok">已启用</span>' : '<span class="badge badge-muted">已禁用</span>'}</td>
+            <td>${lastHtml}</td>
+            <td>
+              <button class="btn btn-sm ${p.enabled ? "btn-warn" : "btn-ok"}" onclick="togglePlugin('${esc(p.plugin_id)}', ${!p.enabled})">
+                ${p.enabled ? "禁用插件" : "启用插件"}
+              </button>
+            </td>
+          </tr>`;
+      }).join("");
+
+      const box = document.getElementById("eval-plugins-checkboxes");
+      box.innerHTML = state.plugins.map(p => `
+        <label>
+          <input type="checkbox" class="eval-plugin-cb" value="${esc(p.plugin_id)}" ${p.plugin_id === "quality" ? "checked" : ""} />
+          ${esc(p.plugin_id)} <span class="mono" style="color:var(--muted)">(${p.enabled ? "启用" : "已禁用"})</span>
+        </label>`).join("");
+    }
+
+    async function togglePlugin(pluginId, enabled) {
+      try {
+        await api(`/api/plugins/${encodeURIComponent(pluginId)}`, { method: "PATCH", body: { enabled } });
+        showToast(`插件 ${pluginId} 已${enabled ? "启用" : "禁用"}（持久化生效）`);
+        await loadPlugins();
+      } catch (err) { renderFeedbackBox("plugins-error-slot", err); }
+    }
+
+    async function loadEvaluations() {
+      const data = await api("/api/evaluations");
+      state.evaluations = data.evaluations || [];
+      const sel = document.getElementById("eval-history-select");
+      const prev = state.currentEvalId || sel.value;
+      if (!state.evaluations.length) {
+        sel.innerHTML = '<option value="">暂无评估记录</option>';
+        document.getElementById("eval-detail-area").innerHTML = "";
+        return;
+      }
+      sel.innerHTML = state.evaluations.map(e =>
+        `<option value="${esc(e.eval_id)}">${esc(e.eval_id)} [${esc(e.plugins.join(","))}] (${esc(e.status)}) — ${esc(e.created_at.slice(0, 19))}</option>`
+      ).join("");
+      state.currentEvalId = state.evaluations.some(e => e.eval_id === prev) ? prev : state.evaluations[0].eval_id;
+      sel.value = state.currentEvalId;
+      await loadSelectedEvaluation();
+    }
+
+    async function runEvaluation(overridePlugins = null) {
+      const run_id = document.getElementById("eval-candidate-run").value || null;
+      const baseline_run_id = document.getElementById("eval-baseline-run").value || null;
+      const references_path = document.getElementById("eval-references-path").value.trim() || null;
+      const plugins = overridePlugins || Array.from(document.querySelectorAll(".eval-plugin-cb:checked")).map(cb => cb.value);
+      if (!run_id || !references_path) {
+        renderFeedbackBox("eval-error-slot", {
+          target: "插件评估",
+          code: "missing_eval_inputs",
+          reason: "请选择待评估审核运行并填写参考标签 JSONL 路径。",
+          next_actions: [],
+        });
+        return;
+      }
+      try {
+        const res = await api("/api/evaluations", {
+          method: "POST",
+          body: { run_id, baseline_run_id, references_path, plugins: plugins.length ? plugins : ["quality"] },
+        });
+        state.currentEvalId = res.eval_id;
+        if (res.error_feedbacks && res.error_feedbacks.length) {
+          renderFeedbackBox("eval-error-slot", res.error_feedbacks);
+          renderFeedbackBox("plugins-error-slot", res.error_feedbacks);
+        } else {
+          renderFeedbackBox("eval-error-slot", null);
+          renderFeedbackBox("plugins-error-slot", null);
+        }
+        showToast(`评估完成 (${res.eval_id})：状态 ${res.status}`);
+        await loadPlugins();
+        await loadEvaluations();
+      } catch (err) { renderFeedbackBox("eval-error-slot", err); }
+    }
+
+    function rerunWithHealthyPlugins(healthy) {
+      if (!healthy.length) { showToast("没有可用的健康插件"); return; }
+      runEvaluation(healthy);
+    }
+
+    async function loadSelectedEvaluation() {
+      const eid = document.getElementById("eval-history-select").value || state.currentEvalId;
+      state.currentEvalId = eid || null;
+      if (!eid) return;
+      const detail = await api(`/api/evaluations/${encodeURIComponent(eid)}`);
+      state.currentEvalDetail = detail;
+      renderEvaluationDetail(detail);
+    }
+
+    function setComparisonFilter(f) {
+      state.comparisonFilter = f;
+      renderEvaluationDetail(state.currentEvalDetail);
+    }
+
+    function renderEvaluationDetail(d) {
+      const area = document.getElementById("eval-detail-area");
+      if (!d) { area.innerHTML = ""; return; }
+      const sum = d.summary || {};
+      const qm = sum.quality_metrics || null;
+      const cmp = sum.comparison || null;
+
+      if (sum.error_feedbacks && sum.error_feedbacks.length) {
+        renderFeedbackBox("eval-error-slot", sum.error_feedbacks);
+      }
+
+      const fmtNum = v => (v === null || v === undefined) ? "N/A" : Number(v).toFixed(4);
+      let html = "";
+      if (qm) {
+        html += `
+          <div class="kpi-row" style="margin-top:12px">
+            <div class="kpi"><div class="kpi-label">质量分 Q</div><div class="kpi-val ok">${fmtNum(qm.quality)}</div></div>
+            <div class="kpi"><div class="kpi-label">联合准确率 A</div><div class="kpi-val">${fmtNum(qm.accuracy)}</div></div>
+            <div class="kpi"><div class="kpi-label">机审率</div><div class="kpi-val">${fmtNum(qm.machine_review_rate)}</div></div>
+            <div class="kpi"><div class="kpi-label">机审准确率</div><div class="kpi-val">${fmtNum(qm.machine_accuracy)}</div></div>
+            ${cmp ? `
+              <div class="kpi"><div class="kpi-label">修复 (fixed)</div><div class="kpi-val ok">${cmp.fixed}</div></div>
+              <div class="kpi"><div class="kpi-label">新增错误 (new_error)</div><div class="kpi-val err">${cmp.new_error}</div></div>
+              <div class="kpi"><div class="kpi-label">未变化 (unchanged)</div><div class="kpi-val">${cmp.unchanged}</div></div>
+            ` : ""}
+          </div>`;
+      }
+
+      html += `<div style="margin:10px 0"><strong>插件报告汇总：</strong> ` +
+        (sum.plugins || []).map(p => {
+          const cls = p.status === "ok" ? "badge-ok" : p.status === "disabled" ? "badge-muted" : "badge-err";
+          return `<span class="badge ${cls}" style="margin-right:6px">${esc(p.plugin_id)}@${esc(p.plugin_version)}: ${esc(p.status)}</span>`;
+        }).join("") + `</div>`;
+
+      const qualityRep = (d.reports || []).find(r => r.plugin_id === "quality");
+      const diagRows = (qualityRep?.diagnostics || []).filter(x => x && x.audit_unit_id);
+      if (diagRows.length) {
+        const filtered = state.comparisonFilter === "all" ? diagRows : diagRows.filter(x => x.change === state.comparisonFilter);
+        html += `
+          <div class="filter-pills">
+            ${["all","fixed","new_error","unchanged"].map(f =>
+              `<button class="pill-btn ${state.comparisonFilter === f ? "active" : ""}" onclick="setComparisonFilter('${f}')">${f === "all" ? "全部单元" : f}</button>`
+            ).join("")}
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>单元 ID</th><th>规则</th><th>候选结果</th><th>正确</th><th>基线结果</th><th>对比变化</th><th>问题</th></tr>
+              </thead>
+              <tbody>
+                ${filtered.map(r => {
+                  const ccls = r.change === "fixed" ? "badge-ok" : r.change === "new_error" ? "badge-err" : "badge-muted";
+                  return `<tr>
+                    <td class="mono">${esc(r.audit_unit_id)}</td>
+                    <td>${esc(r.rule_id)}@${esc(r.rule_version)}</td>
+                    <td class="mono">${esc(r.outcome)}</td>
+                    <td>${r.correct ? '<span class="badge badge-ok">✓</span>' : '<span class="badge badge-err">✗</span>'}</td>
+                    <td class="mono">${esc(r.baseline_outcome || "-")}</td>
+                    <td>${r.change ? `<span class="badge ${ccls}">${esc(r.change)}</span>` : "-"}</td>
+                    <td class="mono">${esc((r.issues || []).join(", ") || "-")}</td>
+                  </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>`;
+      }
+      area.innerHTML = html;
+    }
+
+    function exportSelectedEvaluation(fmt) {
+      if (!state.currentEvalId) { showToast("请先选择一条评估记录"); return; }
+      window.location.href = `/api/evaluations/${encodeURIComponent(state.currentEvalId)}/export?format=${encodeURIComponent(fmt)}`;
+    }
+
+    async function loadOverview() {
+      const ov = await api("/api/overview");
+      state.overview = ov;
+      document.getElementById("hdr-workspace").textContent = ov.workspace;
+      document.getElementById("hdr-active-sha").textContent = ov.active_version_sha256 ? shortSha(ov.active_version_sha256) : "未激活";
+      if (ov.official_rules_hint && !document.getElementById("import-rules-path").value) {
+        document.getElementById("import-rules-path").value = ov.official_rules_hint;
+      }
+    }
+
+    async function refreshAll() {
+      await loadOverview();
+      await Promise.all([loadRules(), loadBuilds(), loadRuns(), loadVersions(), loadPlugins(), loadEvaluations()]);
+    }
+
+    refreshAll().catch(err => showToast("初始化加载失败: " + (err.reason || err)));
+  </script>
+</body>
+</html>
