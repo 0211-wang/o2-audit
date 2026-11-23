@@ -242,6 +242,34 @@ class AnnotationTests(unittest.TestCase):
         (trace,) = read_jsonl(self.trace)
         self.assertEqual(trace["error_code"], "annotator_not_configured")
 
+    def test_label_is_the_same_source_as_infer(self):
+        """标注的 label 必须与 infer 对同一单位给出的 label 一致。
+
+        两个命令走同一条 pipeline（同一产物、同一 extractor + judge），
+        annotate 只为每个目标额外调用 annotator 取 value/status/bbox；
+        一个单位只审一次，多个目标共享同一次审核。
+        """
+        self.build()
+        write_jsonl(self.targets, [self.target("title"), self.target("occluded", "read_occluded_line")])
+        predictions = self.workspace / "predictions.jsonl"
+        inferred = self.run_cli(
+            "infer", "--input", self.input_path, "--artifacts", self.artifacts, "--out", predictions,
+        )
+        self.assertEqual(inferred.returncode, 0, inferred.stderr)
+        (prediction,) = read_jsonl(predictions)
+
+        completed = self.annotate()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        rows = read_jsonl(self.predictions)
+        self.assertEqual([row["annotation_id"] for row in rows], ["title", "occluded"])
+        for row in rows:
+            self.assertEqual(row["label"], prediction["label"])
+            self.assertEqual(row["audit_unit_id"], prediction["audit_unit_id"])
+
+        traces = read_jsonl(self.trace)
+        self.assertEqual(len({trace["audit_trace_id"] for trace in traces}), 1)
+        self.assertEqual(sum(1 for trace in traces if "audit_trace" in trace), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
