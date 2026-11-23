@@ -5,7 +5,7 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Implemented rules: B001 (3.0 / 3.1), R001–R018, R037–R054 (3.0). Every other
+Implemented rules: B001 (3.0 / 3.1), R001–R018, R031–R036, R037–R054 (3.0). Every other
 rule returns a *legal* ``execution_status=error`` result instead of a guessed
 verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
@@ -41,7 +41,14 @@ R049–R054 (F09 跨材料关系核验) 按侧取数：包装侧只读 ``package
 比较三方。规则原文把“确证不一致”列为违规，所以两方已读出不同值时优先 reject，
 只有缺一方或读不清时才 ambiguous。R050（组件表）与 R052（型号—规格表）暂时没有
 类型化键，先按“组件 → 型号”“型号 → 规格”的行文本解析；矩阵式组件表如果只输出
-行列标签、配对被黑点遮挡，则判 ambiguous 而不是猜一个排列。
+行列标签、配对被黑点遮挡，则判 ambiguous 而不是猜一个排列。B 的新矩阵输出
+``component_model_pair``（每格一条 ``组件ID=型号``、斜纹格 unreadable）直接消费。
+
+R031–R036 (F06 警示与说明内容) 从包装/说明材料的 OCR 行文本恢复整句警示，B
+没有为这些句子发类型化键。文本有两个视图：compacted 去掉全部空白（“仅供练习
+使用”允许字符间换行），spaced 把空白压成一个空格（“Keep dry”的英文精确比较要
+保留词间空格与大小写）。作废/矛盾/缺否定词等“确证违规”优先 reject；警示区域
+存在不可读行时才降为 ambiguous。
 """
 
 from __future__ import annotations
@@ -3909,6 +3916,274 @@ def _judge_r054(context, view, evidence_index, artifact):
     )
 
 
+# ---------------------------------------------------------------------------
+# F06 警示与说明内容（R031–R036）
+#
+# B 目前没有为这些句子发类型化 key，整族都从包装/说明材料的 OCR 行文本恢复。
+# 文本有两种视图：compacted（去掉全部空白，汉字词组允许字符间换行）与
+# spaced（空白压成一个空格，供“Keep dry”这种必须保留空格的英文精确匹配）。
+# ---------------------------------------------------------------------------
+
+_F06_ROLES = ("package_photos", "instruction_photos")
+_F06_COMPACT = re.compile(r"\s+")
+_F06_SPACED = re.compile(r"\s+")
+_PRACTICE_NOTICE = "仅供练习使用"
+_INDOOR_ONLY = "仅供室内使用"
+_OUTDOOR_LONG = "适合室外长期放置"
+_STEP_NAMES = ("连接底座", "固定主体", "检查连接")
+_STEP_RE = re.compile(r"(\d+)\s*(连接底座|固定主体|检查连接)")
+_DETACH_GOOD = ("使用时不可拆卸", "收纳时可拆卸")
+_DETACH_BAD = ("使用时可拆卸", "收纳时不可拆卸")
+_KEEP_DRY_CN = "保持干燥"
+_KEEP_DRY_EN = "Keep dry"
+_UPRIGHT_NOTICE = "请勿倒置"
+
+
+def _f06_text(evidence_index, roles, context):
+    """Read the warning-text surface of one unit.
+
+    Returns ``(compacted, spaced, unreadable, refs)``: compacted drops all
+    whitespace (so Chinese phrases may wrap lines), spaced collapses runs of
+    whitespace to a single space (so ``Keep dry`` keeps its inner space).
+    Lines containing a mask marker are not added to either text but set the
+    ``unreadable`` flag.
+    """
+    material_ids = _materials_with_role(context, roles)
+    refs = _material_refs(evidence_index, material_ids)
+    compacted_parts = []
+    spaced_parts = []
+    unreadable = False
+    for ref in refs:
+        item = evidence_index.get(ref)
+        text = item.get("evidence_text") if isinstance(item, dict) else None
+        if not isinstance(text, str):
+            continue
+        for segment in _split_field_segments(text.strip()):
+            if not segment or _is_unreadable(segment):
+                unreadable = True
+                continue
+            segment = normalize_text(segment)
+            compacted_parts.append(_F06_COMPACT.sub("", segment))
+            spaced_parts.append(_F06_SPACED.sub(" ", segment).strip())
+    return "".join(compacted_parts), " ".join(spaced_parts), unreadable, refs
+
+
+def _judge_r031(context, view, evidence_index, artifact):
+    """R031：包装须完整出现“仅供练习使用”六个汉字，缺字/同音/只写“练习用”不符合。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    if _PRACTICE_NOTICE in compacted:
+        return _decision(
+            "pass", "applicable", "practice_notice_complete",
+            "包装完整出现“仅供练习使用”六个汉字。", refs,
+        )
+    incomplete = (
+        "练习用" in compacted
+        or "仅供练习" in compacted
+        or "练习使" in compacted
+        or ("练习" in compacted and "使用" in compacted)
+        or ("仅供" in compacted and "使用" in compacted)
+    )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "practice_notice_unreadable",
+            "包装警示文字存在不可读部分，无法确认“仅供练习使用”是否完整出现。", refs,
+        )
+    if incomplete:
+        return _decision(
+            "reject", "applicable", "practice_notice_incomplete",
+            "包装出现“练习用”等字样但没有完整给出“仅供练习使用”六个汉字，"
+            "缺字、同音替换或缩写都不符合。", refs,
+        )
+    return _decision(
+        "reject", "applicable", "practice_notice_missing",
+        "包装没有出现“仅供练习使用”六个汉字。", refs,
+    )
+
+
+def _judge_r032(context, view, evidence_index, artifact):
+    """R032：同一包装不得同时出现“仅供室内使用”与“适合室外长期放置”。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    indoor = _INDOOR_ONLY in compacted
+    outdoor = _OUTDOOR_LONG in compacted
+    if indoor and outdoor:
+        return _decision(
+            "reject", "applicable", "usage_statement_conflict",
+            "同一包装同时明确出现“仅供室内使用”与“适合室外长期放置”，"
+            "两句均明确可见即判为不符合，不以字号大小决定优先级。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "usage_statement_unreadable",
+            "包装警示文字存在不可读部分，无法确认限制性文案是否互相矛盾。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "usage_statements_consistent",
+        "包装的限制性文案没有同时出现互相矛盾的两句。", refs,
+    )
+
+
+def _judge_r033(context, view, evidence_index, artifact):
+    """R033：组装说明须按顺序标明 1 连接底座、2 固定主体、3 检查连接。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    matches = [(m.group(1), m.group(2)) for m in _STEP_RE.finditer(compacted)]
+    names = [name for _number, name in matches]
+    missing = [name for name in _STEP_NAMES if name not in names]
+    if missing and unreadable:
+        return _decision(
+            "ambiguous", "applicable", "steps_unreadable",
+            "组装说明存在不可读部分，无法确认缺少的步骤 {} 是否被遮挡。".format(
+                "、".join(missing)
+            ),
+            refs,
+        )
+    if missing:
+        return _decision(
+            "reject", "applicable", "step_missing",
+            "组装说明缺少步骤：{}。".format("、".join(missing)), refs,
+        )
+    numbers = [number for number, _name in matches]
+    if len(set(numbers)) != len(numbers):
+        return _decision(
+            "reject", "applicable", "step_number_duplicated",
+            "组装步骤出现重复编号，不符合“1 连接底座、2 固定主体、3 检查连接”的标明要求。",
+            refs,
+        )
+    if any(number not in ("1", "2", "3") for number in numbers):
+        return _decision(
+            "reject", "applicable", "step_number_invalid",
+            "组装步骤编号不是 1/2/3，不符合按顺序标明的要求。", refs,
+        )
+    order = []
+    for _number, name in matches:
+        if name not in order:
+            order.append(name)
+    if order != list(_STEP_NAMES):
+        return _decision(
+            "reject", "applicable", "step_order_reversed",
+            "组装步骤次序颠倒：实际顺序为 {}。".format("、".join(order)), refs,
+        )
+    return _decision(
+        "pass", "applicable", "steps_in_order",
+        "组装说明按顺序标明“1 连接底座”“2 固定主体”“3 检查连接”。", refs,
+    )
+
+
+def _judge_r034(context, view, evidence_index, artifact):
+    """R034：申报可在收纳状态拆卸的商品，须同时给出两种拆卸说明，不得互换。"""
+    flag = _metadata(context, "declared_detachable", "detachable_in_storage",
+                     "can_detach_in_storage")
+    if flag is None:
+        return _decision(
+            "ambiguous", "applicable", "detachable_declaration_unknown",
+            "申报没有给出“是否可在收纳状态拆卸”的字段，无法确认本条是否适用。", [],
+        )
+    if isinstance(flag, bool):
+        detachable = flag
+    else:
+        detachable = as_bool(flag)
+    if detachable is not True:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "申报明确不可在收纳状态拆卸，本条不适用，规则不施加约束。", [],
+        )
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    good1 = _DETACH_GOOD[0] in compacted
+    good2 = _DETACH_GOOD[1] in compacted
+    if good1 and good2:
+        return _decision(
+            "pass", "applicable", "detachable_notice_complete",
+            "说明同时给出“使用时不可拆卸”和“收纳时可拆卸”。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "detachable_notice_unreadable",
+            "说明存在不可读部分，无法确认两条拆卸条件是否完整给出。", refs,
+        )
+    if _DETACH_BAD[0] in compacted or _DETACH_BAD[1] in compacted:
+        return _decision(
+            "reject", "applicable", "detachable_notice_swapped",
+            "说明把两条拆卸条件互换（应为“使用时不可拆卸”和“收纳时可拆卸”）。", refs,
+        )
+    return _decision(
+        "reject", "applicable", "detachable_notice_missing",
+        "说明没有同时给出“使用时不可拆卸”和“收纳时可拆卸”。", refs,
+    )
+
+
+def _judge_r035(context, view, evidence_index, artifact):
+    """R035：关键句须与 language_mode 一致；英文按原文精确比较大小写。"""
+    mode = _metadata(context, "language_mode")
+    if not isinstance(mode, str) or not mode.strip():
+        return _decision(
+            "ambiguous", "applicable", "language_mode_unknown",
+            "任务没有给出 language_mode，无法确认需要哪种语言的关键句。", [],
+        )
+    mode = normalize_text(mode)
+    compacted, spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    cn = _KEEP_DRY_CN in compacted
+    en = _KEEP_DRY_EN in spaced
+    if mode == "中文":
+        if cn:
+            return _decision("pass", "applicable", "statement_present",
+                             "中文关键句“保持干燥”存在。", refs)
+        if unreadable:
+            return _decision("ambiguous", "applicable", "statement_unreadable",
+                             "关键句区域不可读，无法确认“保持干燥”是否存在。", refs)
+        return _decision("reject", "applicable", "statement_missing",
+                         "language_mode 为中文但没有出现“保持干燥”。", refs)
+    if mode == "英文":
+        if en:
+            return _decision("pass", "applicable", "statement_present",
+                             "英文关键句“Keep dry”存在且大小写与原文一致。", refs)
+        if unreadable:
+            return _decision("ambiguous", "applicable", "statement_unreadable",
+                             "关键句区域不可读，无法确认“Keep dry”是否存在。", refs)
+        return _decision(
+            "reject", "applicable", "statement_missing",
+            "language_mode 为英文但没有按原文大小写精确出现“Keep dry”，"
+            "中文或其他写法不能代替。", refs,
+        )
+    if mode == "双语":
+        if cn and en:
+            return _decision("pass", "applicable", "statement_present",
+                             "“保持干燥”与“Keep dry”两句都存在。", refs)
+        if unreadable:
+            return _decision("ambiguous", "applicable", "statement_unreadable",
+                             "关键句区域不可读，无法确认两个语言版本是否都存在。", refs)
+        return _decision("reject", "applicable", "statement_missing",
+                         "language_mode 为双语但“保持干燥”与“Keep dry”没有同时出现。", refs)
+    return _decision(
+        "ambiguous", "applicable", "language_mode_unknown",
+        "language_mode 取值“{}”不是中文/英文/双语之一，无法确认需要哪种语言的关键句。".format(mode),
+        [],
+    )
+
+
+def _judge_r036(context, view, evidence_index, artifact):
+    """R036：需要“请勿倒置”的包装不得只写“请倒置”或“倒置”。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    if _UPRIGHT_NOTICE in compacted:
+        return _decision(
+            "pass", "applicable", "negation_preserved",
+            "包装完整出现“请勿倒置”，否定词保留。", refs,
+        )
+    if "请倒置" in compacted or "倒置" in compacted:
+        return _decision(
+            "reject", "applicable", "negation_missing",
+            "包装只出现“请倒置”/“倒置”，明确缺少否定词“勿”。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "negation_unreadable",
+            "警示文字存在不可读部分，无法确认否定词“勿”是否被遮挡。", refs,
+        )
+    return _decision(
+        "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+        "包装没有出现任何“倒置”提示，本条“需要请勿倒置”的前提不成立，规则不施加约束。",
+        refs,
+    )
+
+
 HANDLERS = {
     "R001": _judge_r001,
     "R002": _judge_r002,
@@ -3946,6 +4221,12 @@ HANDLERS = {
     "R052": _judge_r052,
     "R053": _judge_r053,
     "R054": _judge_r054,
+    "R031": _judge_r031,
+    "R032": _judge_r032,
+    "R033": _judge_r033,
+    "R034": _judge_r034,
+    "R035": _judge_r035,
+    "R036": _judge_r036,
     "B001": _judge_b001,
 }
 
@@ -3987,6 +4268,12 @@ VERSION_SUPPORT = {
     "R052": ("3.0",),
     "R053": ("3.0",),
     "R054": ("3.0",),
+    "R031": ("3.0",),
+    "R032": ("3.0",),
+    "R033": ("3.0",),
+    "R034": ("3.0",),
+    "R035": ("3.0",),
+    "R036": ("3.0",),
 }
 
 
