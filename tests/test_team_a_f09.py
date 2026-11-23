@@ -213,6 +213,64 @@ class R050ComponentTests(unittest.TestCase):
         result = judge(self._context(declared=[]), evidence=lines("a → EDU-753"))
         self.assertEqual(("ambiguous", "declared_components_unknown"), verdict(result))
 
+    # --- B 的矩阵新格式：component_model_pair 事实，每格一条 ---
+
+    def _cell(self, value, *, status="observed", ref="ev-cell", index=0):
+        return fact("component_model_pair", value, status=status, ref=ref, index=index)
+
+    def _cells(self, pairs, hatched=0):
+        facts = [self._cell(value, ref="ev-cell-%d" % i, index=i)
+                 for i, value in enumerate(pairs)]
+        for i in range(hatched):
+            facts.append(fact("component_model_pair", None, status="unreadable",
+                              ref="ev-cell-%d" % (len(pairs) + i), index=len(pairs) + i))
+        evidence = [
+            line_evidence("格子 %d" % i, material_id=CERT, evidence_id="ev-cell-%d" % i)
+            for i in range(len(pairs) + hatched)
+        ]
+        return facts, evidence
+
+    def test_typed_pairs_match_pass(self):
+        facts, evidence = self._cells(["a=EDU-753", "b=EDU-268"])
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("pass", "components_match"), verdict(result))
+
+    def test_typed_swapped_pairs_are_rejected(self):
+        facts, evidence = self._cells(["a=EDU-268", "b=EDU-753"])
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("reject", "component_model_mismatch"), verdict(result))
+
+    def test_typed_undeclared_component_is_rejected(self):
+        facts, evidence = self._cells(["a=EDU-753", "b=EDU-268", "c=EDU-100"])
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("reject", "component_undeclared"), verdict(result))
+
+    def test_typed_missing_component_with_no_hatch_is_rejected(self):
+        facts, evidence = self._cells(["a=EDU-753"])
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("reject", "component_missing"), verdict(result))
+
+    def test_typed_missing_component_with_hatch_is_ambiguous(self):
+        facts, evidence = self._cells(["a=EDU-753"], hatched=1)
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("ambiguous", "component_model_unreadable"), verdict(result))
+
+    def test_typed_all_correct_with_hatch_is_ambiguous(self):
+        facts, evidence = self._cells(["a=EDU-753", "b=EDU-268"], hatched=1)
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("ambiguous", "component_model_unreadable"), verdict(result))
+
+    def test_typed_pair_accepts_colon_separator(self):
+        facts, evidence = self._cells(["a：EDU-753", "b:EDU-268"])
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("pass", "components_match"), verdict(result))
+
+    def test_typed_facts_win_over_text_evidence(self):
+        facts, evidence = self._cells(["a=EDU-753", "b=EDU-268"])
+        evidence.extend(lines("a → EDU-268", "b → EDU-100"))
+        result = judge(self._context(), facts=facts, evidence=evidence)
+        self.assertEqual(("pass", "components_match"), verdict(result))
+
 
 class R051BatchRangeTests(unittest.TestCase):
     """R051：包装数字批次号须落在证明给出的闭区间内。"""

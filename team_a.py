@@ -3522,21 +3522,69 @@ def _judge_r049(context, view, evidence_index, artifact):
     )
 
 
+_COMPONENT_PAIR_FACT = re.compile(
+    r"^\s*(?P<component>[^=：:]+?)\s*[=：:]\s*(?P<model>.+?)\s*$"
+)
+
+
+def _component_pair_facts(view, evidence_index):
+    """消费 B 的矩阵新格式：`component_model_pair` 事实，每格一条。
+
+    observed 值形如 `T2=P438`（组件 ID=型号）；斜纹格 status=unreadable 且
+    value=null。返回 `(pairs, hatched, refs, has_signal)`：
+    `has_signal=False` 表示 B 还没发这个 key，判定器应退回行文本解析。
+    """
+    facts = view["facts"].get("component_model_pair", [])
+    if not facts:
+        return {}, [], [], False
+    pairs = {}
+    hatched = []
+    refs = []
+    for item in facts:
+        for ref in item.get("evidence_refs") or []:
+            if ref in evidence_index:
+                refs.append(ref)
+        if item.get("status") == FACT_UNREADABLE or item.get("value") is None:
+            hatched.append(item)
+            continue
+        match = _COMPONENT_PAIR_FACT.match(normalize_text(item.get("value") or ""))
+        if match is None:
+            continue
+        component = match.group("component").strip()
+        model = match.group("model").strip()
+        if not component or not model or _is_unreadable(model):
+            hatched.append(item)
+            continue
+        pairs[component] = model
+    return pairs, hatched, sorted(set(refs)), True
+
+
 def _judge_r050(context, view, evidence_index, artifact):
-    """R050：证明组件表的 component_id 与型号配对须与申报清单逐项一致。"""
+    """R050：证明组件表的 component_id 与型号配对须与申报清单逐项一致。
+
+    优先消费 B 的 `component_model_pair` 事实（矩阵每格一条：observed 值
+    `组件ID=型号`，斜纹格 unreadable + value=null），没有该 key 时才退回
+    `_component_pairs` 的行文本解析。判定顺序按 B 的口径：任何已知错配
+    （黑点配对不在申报清单、或申报配对所在格确认空白）→ reject；全对且
+    无斜纹 → pass；无已知错配但存在斜纹格（可能藏错配）→ ambiguous。
+    """
     declared = _declared_components(context)
     if not declared:
         return _decision(
             "ambiguous", "applicable", "declared_components_unknown",
             "任务没有给出可判读的申报组件清单，无法逐项核对配对。", [],
         )
-    pairs, unreadable, refs = _component_pairs(context, evidence_index)
-    if not pairs and not unreadable:
-        return _decision(
-            "ambiguous", "applicable", "component_pairing_unknown",
-            "证明文件里只看到组件号与型号标签，没有可判读的组件—型号配对，"
-            "按证据不足处理（矩阵式组件表需要把黑点/单元格位置一并输出）。", refs,
-        )
+    pairs, hatched, refs, has_signal = _component_pair_facts(view, evidence_index)
+    if not has_signal:
+        pairs, unreadable, refs = _component_pairs(context, evidence_index)
+        if not pairs and not unreadable:
+            return _decision(
+                "ambiguous", "applicable", "component_pairing_unknown",
+                "证明文件里只看到组件号与型号标签，没有可判读的组件—型号配对，"
+                "按证据不足处理（矩阵式组件表需要把黑点/单元格位置一并输出）。", refs,
+            )
+        if unreadable:
+            hatched = [None]
 
     declared_map = {component: model for component, model in declared}
     mismatched = []
@@ -3561,19 +3609,24 @@ def _judge_r050(context, view, evidence_index, artifact):
             "reject", "applicable", "component_undeclared",
             "证明文件多出申报清单里没有的组件：{}。".format("、".join(undeclared)), refs,
         )
-    if unreadable:
-        return _decision(
-            "ambiguous", "applicable", "component_model_unreadable",
-            "组件 {} 的型号不可读，无法确认与申报逐项一致。".format(
-                "、".join(sorted(unreadable))
-            ),
-            refs,
-        )
     missing = [component for component in declared_map if component not in pairs]
-    if missing:
+    if missing and not hatched:
         return _decision(
             "reject", "applicable", "component_missing",
             "证明文件缺少申报组件：{}，要求逐项对应。".format("、".join(sorted(missing))), refs,
+        )
+    if hatched:
+        if missing:
+            return _decision(
+                "ambiguous", "applicable", "component_model_unreadable",
+                "存在斜纹（不可读）格，且申报组件 {} 没有配对记录，斜纹格可能隐藏"
+                "缺失或错配的配对，无法确认逐项一致。".format("、".join(sorted(missing))),
+                refs,
+            )
+        return _decision(
+            "ambiguous", "applicable", "component_model_unreadable",
+            "已读出的配对与申报一致，但矩阵存在斜纹（不可读）格，可能隐藏错配，"
+            "无法确认逐项一致。", refs,
         )
     return _decision(
         "pass", "applicable", "components_match",
