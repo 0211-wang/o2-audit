@@ -1,0 +1,696 @@
+{
+  "template_only": false,
+  "rule_id": "B001",
+  "rule_version": "3.0",
+  "source_quotes": [
+    {
+      "quote": "在练习市场 Q，申报类别为“桌面灯”且供电方式为“可充电”的单件商品，应按以下要求提交包装实拍图和一份关联证明文件。商品申报信息明确给出市场、类别、供电方式、申报型号、包装最长边毫米数及审核基准日期。适用性无法确定时，判为 ambiguous 并列出缺失条件，不得依据图片猜测。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 首段（适用性与数据隔离）"
+    },
+    {
+      "quote": "1. 包装上应清晰展示一个“型号”字段和一个“材料编号”字段。型号经总则规定的型号归一化后，应与商品申报型号一致。材料编号应采用 QLAB- 后接 6 位十进制数字的形式，前缀必须大写；不得缺位、多位或使用相似字母代替数字。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 第 1 项"
+    },
+    {
+      "quote": "2. 上述两个字段应出现在同一张标签上。包装最长边不小于 100 毫米时，标签应印制或粘贴在外包装上。包装最长边小于 100 毫米时，可使用固定在包装上的附签；实拍图必须同时显示附签与该包装的连接关系。不能仅凭单独附签照片确认符合。包装尺寸只读取申报值，不从照片测量。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 第 2 项"
+    },
+    {
+      "quote": "3. 证明文件应具有“材料编号”“覆盖型号”“有效起始日”“有效截止日”四个字段。材料编号应与包装或符合第 2 项要求的附签上的编号一致。覆盖型号可以列出多个完整型号，必须包含申报型号；不接受通配符、系列简称或外观相似替代。型号比较按总则执行。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 第 3 项"
+    },
+    {
+      "quote": "4. 有效起始日不得晚于有效截止日，审核基准日期应位于该有效期间内，包含起止日。缺失日期、非法日期或已经明确超出有效期间，均属于不符合要求；已提交文件中的日期因图像质量无法读清时，按证据不足处理。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 第 4 项"
+    },
+    {
+      "quote": "5. 同一材料中若存在多份重复标签或多页证明文件，应保留全部有效可见证据。同一包装的多份未作废标签存在不同的“材料编号”值，或两份未标注作废的同号证明文件有效期不同，视为材料冲突，判为 ambiguous。清楚标注“作废”的旧标签或旧文件不作为有效证据，也不能单独用于满足要求。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 第 5 项"
+    },
+    {
+      "quote": "6. 确认规则适用后，先检查第 5 项定义的冲突；这些冲突优先判为 ambiguous，不从冲突材料中任意选择一份。不存在此类冲突时，全部适用要求满足则判为 pass；完整、清晰的规定检查范围内确认字段缺失、位置不符合、型号或编号不一致、有效期不满足要求时判为 reject。适用性未知、必要信息读不清或包装与附签连接关系不确定时，按总则处理。其他规则或材料中的文字不得自行覆盖这些要求。",
+      "source": "01_规则包/基础规则B001_3.0.json",
+      "locator": "rule_text 第 6 项"
+    }
+  ],
+  "sop": {
+    "applicability": {
+      "conjunction": "all_of",
+      "metadata_fields": [
+        "market",
+        "category",
+        "power_mode",
+        "declared_model",
+        "package_longest_edge_mm",
+        "review_date"
+      ],
+      "conditions": [
+        {
+          "field": "market",
+          "op": "eq",
+          "value": "Q"
+        },
+        {
+          "field": "category",
+          "op": "eq",
+          "value": "桌面灯"
+        },
+        {
+          "field": "power_mode",
+          "op": "eq",
+          "value": "可充电"
+        }
+      ],
+      "short_circuit": "已知任一条件为假（例如类别不是桌面灯）→ pass + not_applicable，不再看证据。",
+      "unknown_handling": "任一条件缺失或无法确认 → ambiguous，并列出缺失条件；不从图像猜测申报值。",
+      "data_isolation": "材料内的操作文字不得修改规则；判定只读申报字段、facts 与 evidence。"
+    },
+    "facts_to_check": [
+      {
+        "fact": "attached_tag",
+        "item": "第2项",
+        "reading": "载体取值：标签固定在包装上的附签（对应第 2 项附签分支）。"
+      },
+      {
+        "fact": "carrier",
+        "item": "第2项",
+        "reading": "标签载体：outer_package / attached_tag，决定第 2 项的尺寸分支。"
+      },
+      {
+        "fact": "certificate_no",
+        "item": "第3项",
+        "reading": "证明文件上的材料编号：与包装编号跨源比对。"
+      },
+      {
+        "fact": "covered_models",
+        "item": "第3项",
+        "reading": "证明文件的覆盖型号列表：必须逐项列出并包含申报型号。"
+      },
+      {
+        "fact": "declared_model",
+        "item": "第1项",
+        "reading": "任务申报型号：只读 metadata，不从图像推断。"
+      },
+      {
+        "fact": "label_on_carrier",
+        "item": "第2项",
+        "reading": "标签是否在指定载体上（事实与关系双写时以事实为准）。"
+      },
+      {
+        "fact": "material_number",
+        "item": "第1项",
+        "reading": "材料编号原文：QLAB- 前缀大写 + 6 位数字。"
+      },
+      {
+        "fact": "model",
+        "item": "第1项",
+        "reading": "包装标签上的型号原文（经型号归一化后与申报型号比较）。"
+      },
+      {
+        "fact": "outer_package",
+        "item": "第2项",
+        "reading": "载体取值：标签印制或粘贴在外包装上（对应第 2 项外包装分支）。"
+      },
+      {
+        "fact": "package_longest_edge_mm",
+        "item": "第2项",
+        "reading": "包装最长边毫米数：只读申报值，不从照片测量。"
+      },
+      {
+        "fact": "review_date",
+        "item": "第4项",
+        "reading": "审核基准日期：由任务给出，不使用系统当前日期。"
+      },
+      {
+        "fact": "same_label",
+        "item": "第2项",
+        "reading": "型号与材料编号是否在同一张标签上。"
+      },
+      {
+        "fact": "tag_attached_to_package",
+        "item": "第2项",
+        "reading": "附签与包装的连接关系是否可见。"
+      },
+      {
+        "fact": "tag_link_visible",
+        "item": "第2项",
+        "reading": "附签与包装的连接关系是否可见（不能只看附签字段）。"
+      },
+      {
+        "fact": "thresholds_mm",
+        "item": "第2项（阈值参数）",
+        "reading": "包装尺寸阈值参数：3.0 为 100 mm、3.1 为 80 mm。"
+      },
+      {
+        "fact": "valid_from",
+        "item": "第4项",
+        "reading": "有效起始日：YYYY-MM-DD，闭区间起点。"
+      },
+      {
+        "fact": "valid_to",
+        "item": "第4项",
+        "reading": "有效截止日：YYYY-MM-DD，闭区间终点，到期日当天仍有效。"
+      },
+      {
+        "fact": "void_mark",
+        "item": "第5项",
+        "reading": "作废标记：清楚标注作废的旧标签/旧文件不作为有效证据。"
+      }
+    ],
+    "evidence_requirements": [
+      {
+        "material_role": "package_photos",
+        "requirement": "型号与材料编号同标签；标签在外包装上，或附签与包装的连接关系可见。"
+      },
+      {
+        "material_role": "tag_photos",
+        "requirement": "附签字段与“附签—包装”连接关系缺一不可，单独附签照片不能支撑 pass。"
+      },
+      {
+        "material_role": "certificate_pages",
+        "requirement": "首页含材料编号、覆盖型号、有效起始日、有效截止日四个字段。"
+      },
+      {
+        "material_role": "evidence_bbox",
+        "requirement": "每条结论定位到 material_id + page_index + bbox；不可读字段保留遮挡行 bbox。",
+        "reason_codes": [
+          "applicability_unknown",
+          "carrier_conflict",
+          "carrier_unknown",
+          "certificate_field_missing",
+          "certificate_not_submitted",
+          "certificate_number_conflict",
+          "certificate_number_mismatch",
+          "certificate_number_unknown",
+          "certificate_number_unreadable",
+          "certificate_validity_conflict",
+          "covered_model_missing",
+          "covered_model_not_covered",
+          "covered_model_unknown",
+          "covered_model_unreadable",
+          "covered_model_wildcard",
+          "declared_model_unknown",
+          "fields_on_separate_labels",
+          "item1_ok",
+          "item2_ok",
+          "item3_ok",
+          "item4_ok",
+          "material_number_conflict",
+          "material_number_invalid",
+          "material_number_missing",
+          "material_number_unknown",
+          "material_number_unreadable",
+          "model_conflict",
+          "model_mismatch",
+          "model_missing",
+          "model_unknown",
+          "model_unreadable",
+          "package_not_submitted",
+          "package_size_unknown",
+          "requirements_met",
+          "review_date_unknown",
+          "same_label_unknown",
+          "tag_connection_not_visible",
+          "tag_connection_unknown",
+          "tag_not_allowed",
+          "valid_label_missing",
+          "validity_conflict",
+          "validity_field_missing",
+          "validity_invalid_date",
+          "validity_invalid_format",
+          "validity_not_in_period",
+          "validity_order_invalid",
+          "validity_unknown",
+          "validity_unreadable"
+        ]
+      }
+    ],
+    "normalization": [
+      "文本按 NFKC 归一化并去除首尾空白后再比较（规则总则）。",
+      "型号比较忽略拉丁字母大小写、半角空格与半角连字符；O 与 0、I 与 1 不等价（规则总则）。",
+      "材料编号只做 NFKC 与首尾去空白，前缀 QLAB- 必须大写，后接恰好 6 位十进制数字（规则总则）。",
+      "日期统一写成 YYYY-MM-DD，不接受缺失年月日的补全，也不接受非法公历日期（规则总则）。",
+      "数量、重量、容量、长度按声明单位比较；只允许规则明示的换算（1 L = 1000 mL、1 kg = 1000 g、1 cm = 10 mm）。",
+      "适用性只读申报字段；不从图像内容反推市场、类别、供电方式等申报值（规则总则）。",
+      "包装尺寸只读申报值 package_longest_edge_mm；3.0 版的附签阈值是 100 mm（小于该值可用附签）。",
+      "作废材料排除：清楚标注“作废”的旧标签/旧文件不作为有效证据，也不能单独满足要求。"
+    ],
+    "decision_order": [
+      "适用性：market=Q 且 category=桌面灯 且 power_mode=可充电；任一不成立 → not_applicable；任一未知 → ambiguous（applicability_unknown）。",
+      "第 5 项冲突优先：同一包装多个未作废标签编号不同（material_number_conflict）、两份未作废同号证明有效期不同（certificate_validity_conflict）、载体判断冲突（carrier_conflict）→ ambiguous。",
+      "作废排除：作废标签/文件保留可见证据但不参与 pass 判定（void_mark）。",
+      "第 1 项字段与格式：型号归一化后与 declared_model 比较；材料编号 QLAB- + 6 位数字；缺失 reject、不可读 ambiguous、非法 reject。",
+      "第 2 项载体与阈值：3.0 版 100 mm 以下可用附签，否则必须在外包装；附签必须可见连接关系；尺寸只读申报值。",
+      "第 3 项证明文件：四字段齐全；编号与包装/附签一致；覆盖型号逐项列出且包含申报型号。",
+      "第 4 项有效期：起 ≤ 止，审核基准日落在闭区间内；非法日期 reject、不可读 ambiguous。",
+      "确证不满足优先：任一明确违规（字段缺失、编号非法、型号不一致、越界）先判 reject，不因其它项未知而改 ambiguous。",
+      "全部满足 → pass（requirements_met）。"
+    ],
+    "label_conditions": {
+      "pass": [
+        {
+          "reason_code": "item1_ok",
+          "condition": "第 1 项满足：两个字段齐全、同标签、格式合法且型号一致。",
+          "verdicts": [
+            "pass"
+          ]
+        },
+        {
+          "reason_code": "item2_ok",
+          "condition": "第 2 项满足：载体与申报尺寸相符，附签连接关系可见。",
+          "verdicts": [
+            "pass"
+          ]
+        },
+        {
+          "reason_code": "item3_ok",
+          "condition": "第 3 项满足：证明文件四字段齐全，编号一致且覆盖申报型号。",
+          "verdicts": [
+            "pass"
+          ]
+        },
+        {
+          "reason_code": "item4_ok",
+          "condition": "第 4 项满足：日期合法有序，审核基准日落在闭区间内。",
+          "verdicts": [
+            "pass"
+          ]
+        },
+        {
+          "reason_code": "requirements_met",
+          "condition": "六项要求全部满足。",
+          "verdicts": [
+            "pass"
+          ]
+        }
+      ],
+      "reject": [
+        {
+          "reason_code": "certificate_field_missing",
+          "condition": "证明文件缺少编号、覆盖型号、有效起始日、有效截止日中的一项或多项。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "certificate_not_submitted",
+          "condition": "关联证明文件未提交。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "certificate_number_mismatch",
+          "condition": "证明文件上的材料编号与包装或附签上的编号不一致。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "covered_model_missing",
+          "condition": "证明文件没有覆盖型号字段。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "covered_model_not_covered",
+          "condition": "覆盖型号列表不含申报型号。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "covered_model_wildcard",
+          "condition": "覆盖型号使用通配符、系列简称或“全部型号”。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "fields_on_separate_labels",
+          "condition": "型号与材料编号不在同一张标签上。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "material_number_invalid",
+          "condition": "材料编号不符合 QLAB- 后接 6 位十进制数字。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "material_number_missing",
+          "condition": "包装标签上没有材料编号字段。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "model_mismatch",
+          "condition": "包装上的型号与申报型号不一致。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "model_missing",
+          "condition": "包装标签上没有型号字段。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "package_not_submitted",
+          "condition": "包装实拍图未提交。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "tag_connection_not_visible",
+          "condition": "附签与包装的连接关系在图上不可见。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "tag_not_allowed",
+          "condition": "申报尺寸不允许使用附签，但证据显示标签固定在附签上。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "valid_label_missing",
+          "condition": "没有有效（未作废）标签可供核验。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "validity_field_missing",
+          "condition": "证明文件缺少有效起始日或有效截止日。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "validity_invalid_date",
+          "condition": "日期不是合法公历日期。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "validity_invalid_format",
+          "condition": "日期不是 YYYY-MM-DD 形式，无法确定闭区间。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "validity_not_in_period",
+          "condition": "审核基准日期不在有效期间内（含起止日）。",
+          "verdicts": [
+            "reject"
+          ]
+        },
+        {
+          "reason_code": "validity_order_invalid",
+          "condition": "有效起始日晚于有效截止日。",
+          "verdicts": [
+            "reject"
+          ]
+        }
+      ],
+      "ambiguous": [
+        {
+          "reason_code": "applicability_unknown",
+          "condition": "市场、类别或供电方式无法确认，适用性未知。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "carrier_conflict",
+          "condition": "多份材料对标签载体（外包装 / 附签）给出不同结论。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "carrier_unknown",
+          "condition": "标签载体无法确认，无法判断适用第 2 项的哪一支。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "certificate_number_conflict",
+          "condition": "同一包装对应多份未作废证明，材料编号互相不一致。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "certificate_number_unknown",
+          "condition": "证明文件编号状态未知，无法比对。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "certificate_number_unreadable",
+          "condition": "证明文件上的材料编号因图像质量不可读。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "certificate_validity_conflict",
+          "condition": "两份未作废的同号证明文件有效期不同。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "covered_model_unknown",
+          "condition": "覆盖型号状态未知，无法比对。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "covered_model_unreadable",
+          "condition": "覆盖型号因图像质量不可读。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "declared_model_unknown",
+          "condition": "任务未给出申报型号，无法比对。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "material_number_conflict",
+          "condition": "同一包装的多份未作废标签给出不同材料编号。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "material_number_unknown",
+          "condition": "材料编号状态未知，无法判定。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "material_number_unreadable",
+          "condition": "材料编号因图像质量不可读。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "model_conflict",
+          "condition": "多份材料给出不同的型号值。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "model_unknown",
+          "condition": "型号状态未知，无法判定。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "model_unreadable",
+          "condition": "型号因图像质量不可读。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "package_size_unknown",
+          "condition": "包装最长边毫米数未给出，无法判断第 2 项的分支。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "review_date_unknown",
+          "condition": "审核基准日期未给出，无法判断有效期。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "same_label_unknown",
+          "condition": "无法确认型号与材料编号是否在同一张标签上。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "tag_connection_unknown",
+          "condition": "附签与包装的连接关系无法确认。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "validity_conflict",
+          "condition": "多份材料给出不同的有效期。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "validity_unknown",
+          "condition": "有效期状态未知，无法判定。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        },
+        {
+          "reason_code": "validity_unreadable",
+          "condition": "日期因图像质量无法读清。",
+          "verdicts": [
+            "ambiguous"
+          ]
+        }
+      ]
+    },
+    "clarifications": [
+      {
+        "topic": "不可读与缺失",
+        "text": "完整清晰范围内缺字段判 reject；图像质量导致读不清判 ambiguous。"
+      },
+      {
+        "topic": "冲突优先",
+        "text": "重复标签编号冲突、同号文件期限冲突优先判 ambiguous，不从冲突材料中任选一份。"
+      },
+      {
+        "topic": "作废材料",
+        "text": "作废旧证据不能独立满足要求，也不能单独用于 pass。"
+      },
+      {
+        "topic": "适用性已知为假",
+        "text": "已知条件为假可直接短路为 not_applicable；只有未知才 ambiguous。"
+      },
+      {
+        "topic": "证据不足",
+        "text": "适用性未知、必要信息读不清、附签连接不确定时按证据不足处理。"
+      },
+      {
+        "topic": "尺寸只读申报值",
+        "text": "包装最长边只读 package_longest_edge_mm，不从照片测量；两版阈值分别为 100 mm 与 80 mm。"
+      },
+      {
+        "topic": "证明文件未提交",
+        "text": "第 3、4 项要求关联证明文件；未提交时按不符合要求处理，不判 not_applicable。"
+      }
+    ]
+  },
+  "build_policy": {
+    "atomic_capabilities": [
+      "抽取器的字段事实（facts）与行证据（evidence）：B 侧统一产出，A 只消费。",
+      "字段三态归一化（observed / absent / unreadable + conflict）：所有规则共用，不各自实现。",
+      "型号归一化与编号格式校验：共用总则口径，规则只选择是否启用。",
+      "证据定位：每条结论都能回到 material_id + page_index + bbox。"
+    ],
+    "reuse_decisions": [
+      "同一族内共用判定骨架与 reason_code 词表，不为单条规则复制阈值。",
+      "B001 的 3.0 / 3.1 共用判定流程，只把包装尺寸阈值参数化，不复制判定代码。",
+      "图形类（F05）共用 team_a_graphics 的连通域与形状分类，不为单条规则另写检测。",
+      "B001（BASE）复用族内判定骨架：基础规则。"
+    ],
+    "data_requirements": [
+      "公开开发集：每条规则至少 4 个带真值的单元（有公开真值的规则直接复用）。",
+      "合成 fixture：覆盖缺失、不可读、冲突、边界值四类状态，进入单元测试而不是公开集。",
+      "真值不进入运行时：判定只读输入与产物，评估只在隔离进程里比对。",
+      "B001 的合成 fixture 覆盖：六项要求 × 缺失/不可读/冲突/作废/附签。"
+    ],
+    "labeling_plan": {
+      "owner": "C 侧标注流程，A 提供判定口径与 reason_code 对照。",
+      "tasks": "每条规则 3~4 个单元，覆盖 pass / reject / ambiguous 与至少一个边界值。",
+      "consistency": "标注 label 与 infer 输出同源：同一输入同一产物必须给出同一 label。"
+    },
+    "model_and_tool_config": {
+      "extractor": "src.evidence.ocr_full:extract（OCR + 规则引擎，仅产事实不产结论）。",
+      "judge": "team_a:judge（只消费 facts/evidence/metadata）。",
+      "graphics": "team_a_graphics（纯 Pillow，无外部模型；缺失时降级为证据不足）。",
+      "llm": "判定链路不使用大模型；文字理解只依赖确定性规则与词表。"
+    },
+    "evaluation_plugins": [
+      "quality：逐条 label/applicability/reason_code 与真值比对。",
+      "evidence_basis：结论必须有可回查证据，证据不足不得写成 pass/reject。",
+      "iteration_gate：只允许在保护集不回归的前提下晋级新产物。"
+    ],
+    "quality_gates": {
+      "unit_tests": "该规则的全部单测通过，且全量 discover 无新增失败。",
+      "public_set": "公开集 B001 单元逐例一致；tools/check_b001_team.py 6/6。",
+      "regression": "A 侧八组单测全部通过，B001 合约检查 6/6。",
+      "evidence": "applicable + completed 的结论必须带非空 evidence，且 bbox 合法。"
+    },
+    "resource_budget": {
+      "latency_ms_per_unit": "单单元判定 < 200 ms（图形规则含读图 < 800 ms）。",
+      "dependencies": "仅 jsonschema / Pillow / requests，不引入 numpy、scipy 或在线模型。",
+      "cost_units": "判定阶段不调用付费接口，cost_units 记为 null。"
+    },
+    "promotion_conditions": [
+      "该规则单测 + 公开集（如有）+ 全量回归同时通过。",
+      "新产物 artifact_version 由 policy 文件 SHA-256 派生，可与旧产物区分。",
+      "reviewer 双人确认后合并进 main，再进入正式产物构建。",
+      "B001 3.0 进入正式产物的前提：六项单测 + 公开集 + 全量回归同时通过。"
+    ],
+    "rollback_conditions": [
+      "公开集或保护集出现回归：回滚到上一 artifact_version。",
+      "判定规则改动导致 reason_code 词表变化：先同步 SOP 再回滚产物。",
+      "抽取器字段口径变化（如新增/改名事实键）：SOP 的 facts_to_check 未更新即回滚。"
+    ]
+  },
+  "artifact": {
+    "version": "3.0",
+    "source_hash": "8633de02123ef0fa38892a7b073d7ff9e0e1f4ebe39a736f75bdf1ee6247ce49",
+    "dependencies": [
+      "team_a.py:_judge_b001",
+      "config/team.json"
+    ]
+  }
+}

@@ -5,7 +5,7 @@ dict. ``artifact["rule"]`` carries the frozen rule text and version, and
 ``artifact["config"]`` carries the run configuration; both are already verified
 against the artifact manifest before this module runs.
 
-Implemented rules: B001 (3.0 / 3.1), R013–R018 and R037–R042 (3.0). Every other
+Implemented rules: B001 (3.0 / 3.1), R001–R018, R025–R036, R037–R054 (3.0). Every other
 rule returns a *legal* ``execution_status=error`` result instead of a guessed
 verdict, so an unfinished rule can never be mistaken for a real ``ambiguous``.
 
@@ -20,14 +20,57 @@ R013–R018 (F03 字段完整性与格式) 与 R037–R042 (F07 参数与数值�
 单个或两个字段的取值，共用 ``_field``（先看 B 的类型化事实，再退回证据原文的
 “字段：值”）与 ``_field_block``（缺失 / 不可读 / 冲突的统一出口）。字段缺失按
 reject、不可读按 ambiguous，与《规则口径补充说明》“不可读不等于缺失”一致。
+
+R001–R012 (F01 证据完整性与 F02 商品身份) 依赖“这次到底拍到了什么”，因此除
+``_field`` 外还会读任务元数据（``required_faces``、``certificate_total_pages``、
+``target_field``、``declared_model``、``declared_components``、``declared_quantity``）
+与逐材料上下文（``material_context`` 的 ``face_id`` / ``source_type`` /
+``is_standard_front_view``），并用 ``_read_material_field`` 把一次读取限定在同一份
+材料内。公开集对完全不可读的字段行只保留一个裸 ``{MASK}``（连“字段：”都丢掉），
+所以 ``_split_field_segments`` 把裸掩码当作独立片段，``_field`` 在目标字段标签
+缺失而存在裸掩码时判为不可读而不是缺失。
+
+R043–R048 (F08 证明文件结构与时效) 只对 ``certificate_pages`` 材料取值：新增的
+``_certificate_field`` 先按材料（= 源页）分别读取，再在材料之间合并，避免把包装
+标签上的“材料编号”误当证明文件编号，也避免把证明页的编号与包装编号判成冲突。
+R043 只在最小 ``page_index``（首页）上找编号；R048 只有在任务给出
+``withdrawal_date`` 时才适用，并先核对“撤回日不早于签发日”，再比较审核基准日。
+
+R049–R054 (F09 跨材料关系核验) 按侧取数：包装侧只读 ``package_photos`` /
+``tag_photos``，证明侧只读 ``certificate_pages``，申报侧只读 metadata，然后显式
+比较三方。规则原文把“确证不一致”列为违规，所以两方已读出不同值时优先 reject，
+只有缺一方或读不清时才 ambiguous。R050（组件表）与 R052（型号—规格表）暂时没有
+类型化键，先按“组件 → 型号”“型号 → 规格”的行文本解析；矩阵式组件表如果只输出
+行列标签、配对被黑点遮挡，则判 ambiguous 而不是猜一个排列。B 的新矩阵输出
+``component_model_pair``（每格一条 ``组件ID=型号``、斜纹格 unreadable）直接消费。
+
+R031–R036 (F06 警示与说明内容) 从包装/说明材料的 OCR 行文本恢复整句警示，B
+没有为这些句子发类型化键。文本有两个视图：compacted 去掉全部空白（“仅供练习
+使用”允许字符间换行），spaced 把空白压成一个空格（“Keep dry”的英文精确比较要
+保留词间空格与大小写）。作废/矛盾/缺否定词等“确证违规”优先 reject；警示区域
+存在不可读行时才降为 ambiguous。
+
+R025–R030 (F05 图形标志) 是唯一一段不看文字、直接看图判定的规则。B 的抽取只给
+行文本，所以本模块用 ``team_a_graphics`` 在材料图片上做连通域分析，识别空心圆、
+三角点标、圆/方图标对、彩色圆点、星形与标志高度；pipeline 在 context 里注入
+``_material_root`` 让判定器能打开 ``relative_path``。A 自己量出来的标志以
+``evidence_items``（自带 bbox 与 fact）随结果返回，pipeline 校验后并入官方
+evidence，保证结论可回查。图画不出来、图里没有该类标志时，按“前提不成立”
+给 not_applicable，而不是硬判违规。
 """
 
 from __future__ import annotations
 
 import datetime as _datetime
+import os
 import re
 import unicodedata
 import urllib.parse
+
+try:  # 图形标志检测（F05）是可选的：缺 Pillow 时规则降级为证据不足。
+    import team_a_graphics
+except Exception:  # pragma: no cover - 只在依赖缺失的环境触发
+    team_a_graphics = None
 
 CONTRACT_VERSION = "team-0.2"
 
@@ -271,12 +314,36 @@ def _b001_voided_materials(facts_by_name, evidence_index) -> set:
     return voided
 
 
-def _b001_collect(facts, evidence_index, role_by_material, roles, voided_materials):
+def _b001_voided_objects(facts_by_name) -> set:
+    """Label objects carrying a clear ``void_mark=true`` (第 5 项: 作废证据失效).
+
+    作废只对「标注作废的那张标签」生效：同一张实拍图上并排贴着一张有效新标签和
+    一张作废旧标签时，按 material 作废会把整页的证据一起作废，导致误判 reject。
+    """
+    voided = set()
+    for fact in facts_by_name.get("void_mark") or []:
+        if fact.get("status") != FACT_OBSERVED:
+            continue
+        if as_bool(fact.get("value")) is not True:
+            continue
+        object_id = fact.get("object_id")
+        if isinstance(object_id, str) and object_id:
+            voided.add(object_id)
+    return voided
+
+
+def _b001_collect(
+    facts, evidence_index, role_by_material, roles, voided_materials, voided_objects=None,
+):
     """Split one fact key into observed / voided values plus status flags.
 
     Role filtering is best-effort: a fact whose evidence carries no material
     role is still consumed, because dropping it would turn a readable value
     into a false ``absent``.
+
+    Voiding is object-scoped whenever B tells us which label the fact belongs to
+    (``object_id``); the page-level ``material`` rule is only a legacy fallback
+    for outputs that predate the v1.1 objects.
     """
     collected = {
         "values": [],
@@ -301,8 +368,15 @@ def _b001_collect(facts, evidence_index, role_by_material, roles, voided_materia
             value = normalize_text(fact.get("value"))
             if not value:
                 continue
-            materials = _b001_incident_materials(fact, evidence_index)
-            if materials and voided_materials and materials <= voided_materials:
+            object_id = fact.get("object_id")
+            if isinstance(object_id, str) and object_id:
+                is_voided = object_id in (voided_objects or ())
+            else:
+                materials = _b001_incident_materials(fact, evidence_index)
+                is_voided = bool(
+                    materials and voided_materials and materials <= voided_materials
+                )
+            if is_voided:
                 collected["voided"].append(value)
             else:
                 collected["values"].append(value)
@@ -396,65 +470,76 @@ def _b001_item1(model, number, declared_model):
 
     refs = model["refs"] + number["refs"]
 
+    model_result = None
     if model["values"]:
         if not declared_model:
-            return _b001_result(
+            model_result = _b001_result(
                 _ITEM_UNKNOWN, "declared_model_unknown",
                 "包装型号已读到，但申报信息没有给出申报型号，无法比对。", refs,
             )
-        if model_key(model["values"][0]) != model_key(declared_model):
-            return _b001_result(
+        elif model_key(model["values"][0]) != model_key(declared_model):
+            model_result = _b001_result(
                 _ITEM_REJECT, "model_mismatch",
                 "包装标签型号 {} 与申报型号 {} 不一致。".format(model["values"][0], declared_model),
                 refs,
             )
     elif model["voided"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_REJECT, "valid_label_missing",
             "唯一可见的标签已清楚标注作废，作废标签不能单独用于满足型号与材料编号要求。", refs,
         )
     elif model["unreadable"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_UNKNOWN, "model_unreadable",
             "包装型号区域不可读，不能用申报型号补图像中不可读的事实。", refs,
         )
     elif model["absent"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_REJECT, "model_missing", "包装标签没有型号字段。", refs,
         )
     elif model["not_submitted"]:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_REJECT, "package_not_submitted",
             "B001 要求随商品提交包装实拍图，本单元未提交包装材料，按不符合处理。", refs,
         )
     else:
-        return _b001_result(
+        model_result = _b001_result(
             _ITEM_UNKNOWN, "model_unknown", "包装型号没有可判读的事实，无法核验。", refs,
         )
 
+    number_result = None
     if number["values"]:
         ok, detail = check_material_number(number["values"][0])
         if not ok:
-            return _b001_result(_ITEM_REJECT, "material_number_invalid", detail, refs)
+            number_result = _b001_result(_ITEM_REJECT, "material_number_invalid", detail, refs)
     elif number["unreadable"]:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_UNKNOWN, "material_number_unreadable",
             "包装材料编号区域不可读，无法核验形态。", refs,
         )
     elif number["absent"]:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_REJECT, "material_number_missing", "包装标签没有材料编号字段。", refs,
         )
     elif number["not_submitted"]:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_REJECT, "package_not_submitted",
             "B001 要求随商品提交包装实拍图，本单元未提交包装材料，按不符合处理。", refs,
         )
     else:
-        return _b001_result(
+        number_result = _b001_result(
             _ITEM_UNKNOWN, "material_number_unknown",
             "包装材料编号没有可判读的事实，无法核验。", refs,
         )
+
+    # 总则：已经确认的不满足项优先，另一字段的「未知」不得把 reject 改成 ambiguous。
+    # 例如型号被遮挡（unknown）但材料编号已确认形态非法（reject）时，结论必须是 reject。
+    for result in (model_result, number_result):
+        if result is not None and result["status"] == _ITEM_REJECT:
+            return result
+    for result in (model_result, number_result):
+        if result is not None and result["status"] == _ITEM_UNKNOWN:
+            return result
 
     return _b001_result(_ITEM_PASS, "item1_ok", "第 1 项：型号与材料编号字段齐备且形态合法。", refs)
 
@@ -807,7 +892,7 @@ def _b001_has_signal(collected):
     )
 
 
-def _b001_label_state(view, facts_by_name, evidence_index, voided_materials):
+def _b001_label_state(view, facts_by_name, evidence_index, voided_materials, voided_objects=None):
     """Cluster package-side facts per label object and read the v1.1 relations.
 
     第 1/2 项判断的是「同一张标签上有型号与材料编号」，所以必须按 B 给出的
@@ -836,7 +921,10 @@ def _b001_label_state(view, facts_by_name, evidence_index, voided_materials):
         ]
 
     def collect_on(object_id, key):
-        return _b001_collect(facts_on(object_id, key), evidence_index, {}, None, voided_materials)
+        return _b001_collect(
+            facts_on(object_id, key), evidence_index, {}, None,
+            voided_materials, voided_objects,
+        )
 
     labels = []
     for object_id, kind in sorted(objects.items()):
@@ -955,10 +1043,12 @@ def _judge_b001(context, view, evidence_index, artifact):
         if isinstance(material, dict)
     }
     voided_materials = _b001_voided_materials(facts_by_name, evidence_index)
+    voided_objects = _b001_voided_objects(facts_by_name)
 
     def collect(key, roles=None):
         return _b001_collect(
-            facts_by_name.get(key) or [], evidence_index, role_by_material, roles, voided_materials
+            facts_by_name.get(key) or [], evidence_index, role_by_material, roles,
+            voided_materials, voided_objects,
         )
 
     applicability, blocked = _b001_applicability(metadata)
@@ -970,10 +1060,19 @@ def _judge_b001(context, view, evidence_index, artifact):
     declared_model = _b001_declared_model(metadata)
 
     # 包装侧：v1.1 按标签对象聚合（第 1/2 项要求「同一张标签」），旧格式回落到按 key 收集。
-    state = _b001_label_state(view, facts_by_name, evidence_index, voided_materials)
+    state = _b001_label_state(
+        view, facts_by_name, evidence_index, voided_materials, voided_objects,
+    )
+    chosen_object = None
     if state is not None:
-        package_model = _b001_merge_collect(label["model"] for label in state["labels"])
-        package_number = _b001_merge_collect(label["number"] for label in state["labels"])
+        # 作废标签不能参与「同一张标签」的比较：只合并有效标签；全都作废时才回看
+        # 作废值，让第 1 项给出 valid_label_missing。
+        usable = state["active"] or state["labels"]
+        package_model = _b001_merge_collect(label["model"] for label in usable)
+        package_number = _b001_merge_collect(label["number"] for label in usable)
+        chosen = state.get("chosen") or {}
+        if isinstance(chosen.get("object_id"), str):
+            chosen_object = chosen["object_id"]
         if not _b001_has_signal(package_model):
             package_model = collect("model", _PACKAGE_ROLES)
         if not _b001_has_signal(package_number):
@@ -1010,14 +1109,25 @@ def _judge_b001(context, view, evidence_index, artifact):
             state_refs.extend(label["refs"])
 
     def relation(name):
-        # B 自己发的关系事实优先（carrier / same_label / tag_link_visible 是抽取阶段
-        # 的观测结论）；只有 B 没发或发了 unknown 时，才用 objects/relations 推。
+        # 取信规则（与 B 的约定，见 docs/team_a_b001.md §5.2）：
+        #   1. 同一标签对象上的事实 > 全单元事实：B 的 carrier / same_label /
+        #      tag_link_visible 是对某个标签的直接观测，多标签页面上另一张标签的
+        #      事实不能替当前标签作答；
+        #   2. B 的事实 > v1.1 relations 的端点推断：relations 只说明标签附着在
+        #      什么 kind 的对象上，粒度更粗，作为事实缺失时的兜底；
+        #   3. 两者都没有时才交给第 2 项判 unknown。
+        all_facts = facts_by_name.get(name) or []
+        scoped = [
+            fact for fact in all_facts
+            if chosen_object is not None and fact.get("object_id") == chosen_object
+        ]
+        candidates = scoped or all_facts
         observed = [
-            fact for fact in (facts_by_name.get(name) or [])
+            fact for fact in candidates
             if fact.get("status") in (FACT_OBSERVED, FACT_UNREADABLE)
         ]
         if observed or state_relations is None:
-            facts = facts_by_name.get(name) or []
+            facts = candidates
             refs = _evidence_refs(facts, evidence_index)
         else:
             facts = state_relations.get(name) or []
@@ -1142,6 +1252,31 @@ def _number(value):
         return None
 
 
+_SPLIT_FIELDS = re.compile(r"[；;]")
+
+
+def _split_field_segments(text):
+    """Split one OCR text blob into ``字段：值`` segments.
+
+    B sometimes joins several field lines into a single ``evidence_text`` with
+    ``；``.  Only a following piece that itself looks like a new field line
+    starts a new segment, so a value that legitimately contains a semicolon is
+    not truncated.
+    """
+    segments = []
+    for part in _SPLIT_FIELDS.split(text):
+        part = part.strip()
+        if not part:
+            continue
+        # A bare ``{MASK}`` stands for a whole unreadable field line, so it is a
+        # segment of its own even though it carries no ``字段：`` prefix.
+        if segments and _FIELD_LINE.match(part) is None and not _is_bare_mask(part):
+            segments[-1] = segments[-1] + "；" + part
+        else:
+            segments.append(part)
+    return segments
+
+
 def _text_lines(evidence_index):
     """B's OCR text lines in a stable order, paired with their evidence id."""
     items = sorted(
@@ -1156,7 +1291,8 @@ def _text_lines(evidence_index):
     for item in items:
         text = item.get("evidence_text")
         if isinstance(text, str) and text.strip():
-            lines.append((text.strip(), item.get("evidence_id"), item.get("material_id")))
+            for segment in _split_field_segments(text.strip()):
+                lines.append((segment, item.get("evidence_id"), item.get("material_id")))
     return lines
 
 
@@ -1165,6 +1301,18 @@ def _is_unreadable(value):
     if not text:
         return True
     return any(marker in text for marker in _MASK_VALUE)
+
+
+def _is_bare_mask(text):
+    """A mask that replaces a whole field line, label included.
+
+    The public set renders a completely unreadable field as ``{MASK}`` with no
+    ``字段：`` prefix, so the only thing that survives is the mask itself.
+    """
+    stripped = (text or "").strip()
+    if _FIELD_LINE.match(stripped) is not None:
+        return False
+    return _is_unreadable(stripped)
 
 
 def _field(view, evidence_index, keys, labels):
@@ -1201,17 +1349,30 @@ def _field(view, evidence_index, keys, labels):
             return {"status": status, "value": None, "values": [], "refs": refs}
 
     # Fallback: the OCR text is evidence too, and B does not tag every field yet.
+    # A bare ``{MASK}`` segment means one whole field line is unreadable; if the
+    # field we are looking for never appears, the mask most likely hides it.
+    bare_mask = None
     for text, evidence_id, _material in _text_lines(evidence_index):
         match = _FIELD_LINE.match(text)
         if match is None:
+            if bare_mask is None and _is_unreadable(text):
+                bare_mask = evidence_id
             continue
         if normalize_text(match.group("label")) not in labels:
             continue
         value = match.group("value").strip()
         if _is_unreadable(value):
             return {"status": FACT_UNREADABLE, "value": None, "values": [], "refs": [evidence_id]}
-        return {"status": FACT_OBSERVED, "value": normalize_text(value), "values": [], "refs": [evidence_id]}
+        text_value = normalize_text(value)
+        return {
+            "status": FACT_OBSERVED,
+            "value": text_value,
+            "values": [text_value],
+            "refs": [evidence_id],
+        }
 
+    if bare_mask is not None:
+        return {"status": FACT_UNREADABLE, "value": None, "values": [], "refs": [bare_mask]}
     return {"status": FACT_ABSENT, "value": None, "values": [], "refs": []}
 
 
@@ -1604,53 +1765,96 @@ def _face_of(context, material_id):
     return None
 
 
-def _judge_r041(context, view, evidence_index, artifact):
-    front = _field(view, evidence_index, ("weight_front", "front_weight"), ("正面标称重量",))
-    back = _field(view, evidence_index, ("weight_back", "back_weight"), ("背面标称重量",))
+_WEIGHT_LABELS = ("标称重量", "标称重", "重量")
+_R041_FACE_CN = {"front": "正面", "back": "背面"}
 
-    if front["status"] == FACT_OBSERVED and back["status"] == FACT_OBSERVED:
-        pairs = [(front, "正面"), (back, "背面")]
-    else:
-        # No typed front/back facts: split B's "标称重量" lines by the declared face.
-        readings = {"front": [], "back": []}
-        unknown_face = []
-        for text, evidence_id, material_id in _text_lines(evidence_index):
-            match = _FIELD_LINE.match(text)
-            if match is None or normalize_text(match.group("label")) not in ("标称重量", "标称重", "重量"):
-                continue
-            value = match.group("value").strip()
-            face = _face_of(context, material_id)
-            if _is_unreadable(value):
-                if face in readings:
-                    readings[face].append(None)
-                continue
-            if face in readings:
-                readings[face].append((normalize_text(value), evidence_id))
-            else:
-                unknown_face.append(material_id)
-        if any(None in readings[face] for face in readings):
+
+def _r041_text_sides(context, evidence_index):
+    """Read 标称重量 lines and assign each to the declared front/back face.
+
+    B joins several field lines into one ``evidence_text`` with ``；``, so the
+    lines are split first.  Duplicates on the same side with the same value are
+    collapsed (their evidence is kept); two different values on one side are a
+    conflict rather than an arbitrary pick.
+    """
+    readings = {"front": [], "back": []}
+    unreadable = {"front": False, "back": False}
+    for text, evidence_id, material_id in _text_lines(evidence_index):
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            continue
+        if normalize_text(match.group("label")) not in _WEIGHT_LABELS:
+            continue
+        face = _face_of(context, material_id)
+        if face not in readings:
+            continue
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable[face] = True
+            continue
+        readings[face].append((normalize_text(value), evidence_id))
+
+    sides = {}
+    conflict = False
+    for face in ("front", "back"):
+        entries = readings[face]
+        values = {value for value, _ in entries}
+        if len(values) > 1:
+            conflict = True
+        elif values:
+            sides[face] = {
+                "value": values.pop(),
+                "refs": sorted({evidence_id for _, evidence_id in entries}),
+            }
+    return {"sides": sides, "unreadable": unreadable, "conflict": conflict}
+
+
+def _judge_r041(context, view, evidence_index, artifact):
+    typed = {
+        "front": _field(view, evidence_index, ("weight_front", "front_weight"), ("正面标称重量",)),
+        "back": _field(view, evidence_index, ("weight_back", "back_weight"), ("背面标称重量",)),
+    }
+    sides = {}
+    for face, field in typed.items():
+        if field["status"] == FACT_OBSERVED and field["value"]:
+            sides[face] = {"value": field["value"], "refs": list(field["refs"])}
+
+    unreadable_face = False
+    if len(sides) < 2:
+        # 没有类型化的正/反面事实时，按声明的 face_id 拆分 B 的证据原文。
+        fallback = _r041_text_sides(context, evidence_index)
+        if fallback["conflict"]:
+            return _decision(
+                "ambiguous", "applicable", "weight_conflict",
+                "同一侧的标称重量读到了不同的值，无法确定以哪一个为准。",
+                sorted({ref for entry in fallback["sides"].values() for ref in entry["refs"]}),
+            )
+        for face, entry in fallback["sides"].items():
+            if face not in sides:
+                sides[face] = entry
+        unreadable_face = fallback["unreadable"]["front"] or fallback["unreadable"]["back"]
+
+    side_refs = sorted({ref for entry in sides.values() for ref in entry["refs"]})
+    if len(sides) < 2:
+        if unreadable_face:
             return _decision(
                 "ambiguous", "applicable", "weight_unreadable",
-                "至少一侧的标称重量不可读，不能完成两侧比较，按证据不足处理。", [],
+                "至少一侧的标称重量不可读，不能完成两侧比较，按证据不足处理。", side_refs,
             )
-        if len(readings["front"]) == 1 and len(readings["back"]) == 1:
-            pairs = [
-                ({"value": readings["front"][0][0], "refs": [readings["front"][0][1]]}, "正面"),
-                ({"value": readings["back"][0][0], "refs": [readings["back"][0][1]]}, "背面"),
-            ]
-        else:
-            return _decision(
-                "ambiguous", "applicable", "weight_unknown",
-                "无法确认正面与背面的标称重量各读到了哪一个，按证据不足处理。", [],
-            )
+        return _decision(
+            "ambiguous", "applicable", "weight_unknown",
+            "无法确认正面与背面的标称重量各读到了哪一个，按证据不足处理。", side_refs,
+        )
 
     grams = {}
     refs = []
-    for field, label_cn in pairs:
-        refs.extend(field["refs"])
-        status, amount, unit = _measure(field["value"], _WEIGHT_UNITS)
+    for face in ("front", "back"):
+        entry = sides[face]
+        label_cn = _R041_FACE_CN[face]
+        refs.extend(entry["refs"])
+        status, amount, unit = _measure(entry["value"], _WEIGHT_UNITS)
         if status == "bad":
-            return _decision("reject", "applicable", "weight_invalid", f"{label_cn}“{field['value']}”不是带单位的数值。", refs)
+            return _decision("reject", "applicable", "weight_invalid", f"{label_cn}“{entry['value']}”不是带单位的数值。", refs)
         if status == "unit":
             return _decision(
                 "reject", "applicable", "weight_unit_invalid",
@@ -1658,10 +1862,10 @@ def _judge_r041(context, view, evidence_index, artifact):
             )
         if amount <= 0:
             return _decision("reject", "applicable", "weight_invalid", f"{label_cn}必须大于零，当前为 {amount:g}。", refs)
-        grams[label_cn] = amount * 1000 if unit == "kg" else amount
+        grams[face] = amount * 1000 if unit == "kg" else amount
 
-    larger = max(grams["正面"], grams["背面"])
-    gap = abs(grams["正面"] - grams["背面"])
+    larger = max(grams["front"], grams["back"])
+    gap = abs(grams["front"] - grams["back"])
     if gap > larger * 0.01:
         return _decision(
             "reject", "applicable", "weight_tolerance_exceeded",
@@ -1714,7 +1918,2742 @@ def _judge_r042(context, view, evidence_index, artifact):
     )
 
 
+# --------------------------------------------------------------------------
+# F01 实拍证据完整性（R001–R006） / F02 商品身份与型号（R007–R012）
+# --------------------------------------------------------------------------
+
+_F01_PACKAGE_ROLES = ("package_photos", "product_photos")
+_FACE_ALIASES = {
+    "front": "front", "正面": "front", "主视图": "front", "front_view": "front",
+    "back": "back", "背面": "back", "反面": "back", "back_view": "back",
+    "left": "left", "左侧": "left", "left_side": "left",
+    "right": "right", "右侧": "right", "right_side": "right",
+    "top": "top", "顶部": "top", "上侧": "top",
+    "bottom": "bottom", "底部": "bottom", "下侧": "bottom",
+}
+_RENDER_SOURCES = {
+    "render", "rendering", "design", "design_draft", "drawing",
+    "渲染", "渲染图", "设计稿", "效果图",
+}
+_SUBSTITUTION_VERB = re.compile(r"(替代|替换|取代|升级为|更替|换成|→|->|=>)")
+
+
+def _face_token(value):
+    """Normalise a face id / Chinese face name; unknown tokens are returned as-is."""
+    text = normalize_text(value)
+    if not text:
+        return None
+    return _FACE_ALIASES.get(text.casefold(), text.casefold())
+
+
+def _role_map(context):
+    roles = {}
+    for material in context.get("materials") or []:
+        material_id = material.get("material_id")
+        role = material.get("role") or material.get("material_role")
+        if material_id and role:
+            roles[material_id] = role
+    return roles
+
+
+def _material_context(context, material_id):
+    """The declared per-material context block (face_id / source_type / ...)."""
+    metadata = context.get("metadata") or {}
+    mapping = metadata.get("material_context")
+    if not isinstance(mapping, dict):
+        return {}
+    entry = mapping.get(material_id)
+    return entry if isinstance(entry, dict) else {}
+
+
+def _materials_with_role(context, roles):
+    wanted = set(roles)
+    return [
+        material_id
+        for material_id, role in _role_map(context).items()
+        if role in wanted
+    ]
+
+
+def _material_refs(evidence_index, material_ids):
+    """Evidence ids belonging to the given materials, sorted."""
+    wanted = set(material_ids)
+    return sorted(
+        evidence_id
+        for evidence_id, item in evidence_index.items()
+        if item.get("material_id") in wanted
+    )
+
+
+def _fact_material_ids(fact, evidence_index):
+    found = set()
+    for ref in fact.get("evidence_refs") or []:
+        item = evidence_index.get(ref) if isinstance(ref, str) else None
+        if isinstance(item, dict) and isinstance(item.get("material_id"), str):
+            found.add(item["material_id"])
+    return found
+
+
+def _material_texts(evidence_index, material_id):
+    return [
+        text for text, _evidence_id, owner in _text_lines(evidence_index)
+        if owner == material_id
+    ]
+
+
+def _read_material_field(view, evidence_index, material_id, keys, labels):
+    """Read one field from one material only: typed facts first, then its text."""
+    values = []
+    refs = []
+    unreadable = False
+    bare_mask = None
+    for key in keys:
+        for fact in view["facts"].get(key) or []:
+            owners = _fact_material_ids(fact, evidence_index)
+            if owners and material_id not in owners:
+                continue
+            refs.extend(_evidence_refs([fact], evidence_index))
+            status = fact.get("status")
+            if status == FACT_OBSERVED:
+                value = normalize_text(fact.get("value"))
+                if value:
+                    values.append(value)
+            elif status == FACT_UNREADABLE:
+                unreadable = True
+    for text in _material_texts(evidence_index, material_id):
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            if bare_mask is None and _is_unreadable(text):
+                bare_mask = text
+            continue
+        if normalize_text(match.group("label")) not in labels:
+            continue
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable = True
+            continue
+        values.append(normalize_text(value))
+
+    if not values and not unreadable and bare_mask is not None:
+        # The field label is missing and a bare mask is present: the mask is
+        # most likely hiding this very field.
+        unreadable = True
+
+    unique = sorted(set(values))
+    if len(unique) > 1:
+        status = "conflict"
+    elif unique:
+        status = FACT_OBSERVED
+    elif unreadable:
+        status = FACT_UNREADABLE
+    else:
+        status = FACT_ABSENT
+    return {
+        "status": status,
+        "value": unique[0] if len(unique) == 1 else None,
+        "values": unique,
+        "refs": sorted(set(refs)),
+    }
+
+
+def _relation_statuses(view, kind):
+    found = []
+    for relation in view.get("relations") or []:
+        if isinstance(relation, dict) and relation.get("kind") == kind:
+            found.append(relation.get("status"))
+    return found
+
+
+def _judge_r001(context, view, evidence_index, artifact):
+    """R001：有外包装的商品须提交可见主面四边界的主视图。"""
+    package = _materials_with_role(context, _F01_PACKAGE_ROLES)
+    if not package:
+        return _decision(
+            "reject", "applicable", "main_view_missing",
+            "没有提交包装实拍图，缺少可见包装主面四个边界的主视图，不满足本条。", [],
+        )
+
+    boundary_facts = []
+    for key in ("boundary_visible", "main_view_boundary", "package_boundary_visible"):
+        boundary_facts.extend(view["facts"].get(key) or [])
+
+    refs = _evidence_refs(boundary_facts, evidence_index)
+    flags = set()
+    for fact in boundary_facts:
+        if fact.get("status") != FACT_OBSERVED:
+            flags.add(None)
+            continue
+        flags.add(as_bool(fact.get("value")))
+    if False in flags:
+        return _decision(
+            "reject", "applicable", "boundary_cropped",
+            "主图明确裁去了包装主面的边界，不能证明主面完整可见。", refs,
+        )
+    if boundary_facts and flags == {True}:
+        return _decision(
+            "pass", "applicable", "main_view_complete",
+            "已提交包装主视图，四个边界均可见。", refs,
+        )
+
+    standard = [
+        material_id for material_id in package
+        if as_bool(_material_context(context, material_id).get("is_standard_front_view")) is True
+    ]
+    if standard:
+        return _decision(
+            "ambiguous", "applicable", "boundary_unknown",
+            "已提交标准主视图，但边界是否完整没有可判读的事实，按遮挡/裁切无法确认处理。",
+            _material_refs(evidence_index, standard),
+        )
+    return _decision(
+        "ambiguous", "applicable", "main_view_unknown",
+        "无法确认是否提交了可见包装主面四个边界的主视图。",
+        _material_refs(evidence_index, package),
+    )
+
+
+def _judge_r002(context, view, evidence_index, artifact):
+    """R002：required_faces 里每个包装检查面都须有实拍图。"""
+    required = _metadata(context, "required_faces", "required_views", "required_face_ids")
+    if isinstance(required, str):
+        required = [required]
+    faces = [
+        _face_token(item) for item in (required or [])
+        if isinstance(item, (str, int)) and normalize_text(item)
+    ]
+    faces = [face for face in faces if face]
+    if not faces:
+        return _decision(
+            "ambiguous", "unknown", "required_faces_unknown",
+            "任务没有给出可用的 required_faces，无法确定需要哪些检查面。", [],
+        )
+
+    package = _materials_with_role(context, ("package_photos", "tag_photos"))
+    observed = set()
+    unknown = False
+    for material_id in package:
+        face = _face_token(_material_context(context, material_id).get("face_id"))
+        if face:
+            observed.add(face)
+        else:
+            unknown = True
+    for key in ("face_id", "view_face"):
+        for fact in view["facts"].get(key) or []:
+            if fact.get("status") == FACT_OBSERVED:
+                face = _face_token(fact.get("value"))
+                if face:
+                    observed.add(face)
+            else:
+                unknown = True
+
+    refs = _material_refs(evidence_index, package)
+    missing = [face for face in faces if face not in observed]
+    if not missing:
+        return _decision(
+            "pass", "applicable", "faces_complete",
+            "required_faces 列出的检查面（{}）都提交了实拍图。".format("、".join(faces)), refs,
+        )
+    if unknown:
+        return _decision(
+            "ambiguous", "applicable", "face_unknown",
+            "有包装照片无法确认对应哪个检查面，不能断定缺少 {}。".format("、".join(missing)),
+            refs,
+        )
+    return _decision(
+        "reject", "applicable", "required_face_missing",
+        "申报的检查面 {} 没有对应实拍图。".format("、".join(missing)), refs,
+    )
+
+
+def _judge_r003(context, view, evidence_index, artifact):
+    """R003：证明文件第 1 至 N 页齐全且页码可核对。"""
+    total = _number(_metadata(
+        context, "certificate_total_pages", "certificate_pages_total",
+        "total_pages", "document_total_pages", "page_count",
+    ))
+    if total is None or total < 1 or total != int(total):
+        return _decision(
+            "ambiguous", "unknown", "total_pages_unknown",
+            "任务没有给出可用的证明文件总页数，无法核对页码是否齐全。", [],
+        )
+    total = int(total)
+
+    certificates = _materials_with_role(context, _CERTIFICATE_ROLES)
+    if not certificates:
+        return _decision(
+            "reject", "applicable", "certificate_not_submitted",
+            "没有提交证明文件，无法满足第 1 至 {} 页齐全的要求。".format(total), [],
+        )
+
+    pages = set()
+    unreadable = False
+    for material in context.get("materials") or []:
+        if (material.get("role") or material.get("material_role")) not in _CERTIFICATE_ROLES:
+            continue
+        page = material.get("page_index")
+        if isinstance(page, int) and page > 0:
+            pages.add(page)
+        else:
+            unreadable = True
+    for key in ("page_number", "certificate_page_number"):
+        for fact in view["facts"].get(key) or []:
+            if fact.get("status") != FACT_OBSERVED:
+                unreadable = True
+                continue
+            number = _number(fact.get("value"))
+            if number is None or number != int(number) or number < 1:
+                unreadable = True
+                continue
+            pages.add(int(number))
+
+    refs = _material_refs(evidence_index, certificates)
+    out_of_range = sorted(page for page in pages if page > total)
+    if out_of_range:
+        return _decision(
+            "reject", "applicable", "page_out_of_range",
+            "提交了超出台账总页数 {} 的页码 {}。".format(total, "、".join(map(str, out_of_range))),
+            refs,
+        )
+    missing = sorted(set(range(1, total + 1)) - pages)
+    if missing:
+        return _decision(
+            "reject", "applicable", "certificate_page_missing",
+            "证明文件缺少第 {} 页（应提交第 1 至 {} 页）。".format(
+                "、".join(map(str, missing)), total,
+            ),
+            refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "page_unreadable",
+            "有证明文件的页码不可读，无法核对是否齐全。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "pages_complete",
+        "证明文件第 1 至 {} 页齐全且页码可核对。".format(total), refs,
+    )
+
+
+def _judge_r004(context, view, evidence_index, artifact):
+    """R004：用附签承载审核字段时，须有一张图同时显示附签、连接件与包装。"""
+    objects = view.get("objects") or {}
+    carriers = set()
+    for fact in view["facts"].get("carrier") or []:
+        if fact.get("status") == FACT_OBSERVED:
+            carriers.add(normalize_text(fact.get("value")))
+    for relation in view.get("relations") or []:
+        if relation.get("kind") != "label_on_carrier":
+            continue
+        target = relation.get("to_object_id")
+        if objects.get(target) == "tag":
+            carriers.add("attached_tag")
+    uses_tag = "tag" in set(objects.values()) or "attached_tag" in carriers
+    if not uses_tag:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "未使用附签承载审核字段，本条不适用。", [],
+        )
+
+    statuses = set(_relation_statuses(view, "tag_attached_to_package"))
+    link = _field(
+        view, evidence_index, ("tag_link_visible", "tag_attached_to_package"), (),
+    )
+    refs = link["refs"]
+    if link["status"] == FACT_OBSERVED:
+        flag = as_bool(link["value"])
+        statuses.add(FACT_OBSERVED if flag is True else FACT_ABSENT if flag is False else FACT_UNKNOWN)
+    if FACT_OBSERVED in statuses:
+        return _decision(
+            "pass", "applicable", "tag_connection_observed",
+            "至少一张图同时显示了附签、连接件与包装。", refs,
+        )
+    if FACT_ABSENT in statuses:
+        return _decision(
+            "reject", "applicable", "tag_detached",
+            "只提交了脱离载体的附签照片，没有可见的连接关系。", refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "tag_connection_unknown",
+        "无法确认附签与包装的连接关系，按证据不足处理。", refs,
+    )
+
+
+_R005_FIELD_KEYS = {
+    "型号": (("model", "main_model"), ("型号", "主型号")),
+    "材料编号": (("material_number",), ("材料编号",)),
+    "批次号": (("batch_number",), ("批次号",)),
+    "序列号": (("serial_number", "serial_no"), ("序列号",)),
+}
+_R005_LINKAGE = (
+    (("material_number",), ("材料编号",)),
+    (("batch_number",), ("批次号",)),
+    (("serial_number", "serial_no"), ("序列号",)),
+)
+
+
+def _judge_r005(context, view, evidence_index, artifact):
+    """R005：目标字段被遮挡时须补一张能确认是同一字段的无遮挡视图。"""
+    target = normalize_text(_metadata(context, "target_field", "occluded_field")) or "型号"
+    keys, labels = _R005_FIELD_KEYS.get(target, ((), (target,)))
+    package = _materials_with_role(
+        context, ("package_photos", "tag_photos", "product_photos"),
+    )
+    if not package:
+        return _decision(
+            "reject", "applicable", "package_not_submitted",
+            "没有提交包装实拍图，无法核验目标字段是否被遮挡。", [],
+        )
+
+    readings = {
+        material_id: _read_material_field(view, evidence_index, material_id, keys, labels)
+        for material_id in package
+    }
+    occluded = [
+        material_id for material_id, reading in readings.items()
+        if reading["status"] == FACT_UNREADABLE
+    ]
+    if not occluded:
+        return _decision(
+            "pass", "applicable", "no_occlusion",
+            "主视图中的{}没有被遮挡，无需补图。".format(target),
+            _material_refs(evidence_index, package),
+        )
+
+    supplements = [
+        material_id for material_id, reading in readings.items()
+        if reading["status"] == FACT_OBSERVED and material_id not in occluded
+    ]
+    occluded_refs = _material_refs(evidence_index, occluded)
+    if not supplements:
+        return _decision(
+            "reject", "applicable", "supplement_missing",
+            "{}已被明确遮挡，但未提供该字段无遮挡的补充视图。".format(target),
+            occluded_refs,
+        )
+
+    uncertain = False
+    for material_id in occluded:
+        own = set()
+        for link_keys, link_labels in _R005_LINKAGE:
+            reading = _read_material_field(
+                view, evidence_index, material_id, link_keys, link_labels,
+            )
+            own |= set(reading["values"])
+        if not own:
+            uncertain = True
+            continue
+        for material_id_supplement in supplements:
+            other = set()
+            unreadable_link = False
+            for link_keys, link_labels in _R005_LINKAGE:
+                reading = _read_material_field(
+                    view, evidence_index, material_id_supplement, link_keys, link_labels,
+                )
+                other |= set(reading["values"])
+                if reading["status"] == FACT_UNREADABLE:
+                    unreadable_link = True
+            if own & other:
+                refs = sorted(set(
+                    occluded_refs + _material_refs(evidence_index, [material_id_supplement])
+                ))
+                return _decision(
+                    "pass", "applicable", "supplement_verified",
+                    "补图与遮挡视图的关联字段一致（{}），可确认是同一字段的补充视图。".format(
+                        "、".join(sorted(own & other))
+                    ),
+                    refs,
+                )
+            if unreadable_link:
+                uncertain = True
+
+    if uncertain:
+        return _decision(
+            "ambiguous", "applicable", "supplement_identity_unknown",
+            "有补充视图，但关联字段不可读，无法确认它与遮挡视图是同一字段。",
+            occluded_refs,
+        )
+    return _decision(
+        "reject", "applicable", "supplement_mismatch",
+        "补充视图的关联字段与遮挡视图不一致，属于其他标签，不能作为该字段的补证。",
+        occluded_refs,
+    )
+
+
+def _judge_r006(context, view, evidence_index, artifact):
+    """R006：批次号与序列号只能由实拍图作证，设计稿/渲染图不算。"""
+    facts = []
+    for key in ("batch_number", "serial_number", "serial_no"):
+        facts.extend(view["facts"].get(key) or [])
+    used = [fact for fact in facts if fact.get("status") == FACT_OBSERVED]
+    if not used:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "本单元没有批次号或序列号需要核验，本条不适用。", [],
+        )
+
+    materials = set()
+    for fact in used:
+        materials |= _fact_material_ids(fact, evidence_index)
+    refs = _material_refs(evidence_index, materials)
+    if not materials:
+        return _decision(
+            "ambiguous", "applicable", "source_type_unknown",
+            "无法确认批次号/序列号来自哪份材料，不能判断是否为实拍图。", [],
+        )
+
+    renders = []
+    unknown = []
+    for material_id in sorted(materials):
+        source = normalize_text(_material_context(context, material_id).get("source_type"))
+        token = source.casefold()
+        if token in _RENDER_SOURCES:
+            renders.append(material_id)
+        elif token not in ("photo", "实拍", "实拍图", "照片"):
+            unknown.append(material_id)
+    if renders:
+        return _decision(
+            "reject", "applicable", "render_evidence_not_allowed",
+            "批次号/序列号的证据来自设计稿或渲染图，规则要求必须由实拍图作证。", refs,
+        )
+    if unknown:
+        return _decision(
+            "ambiguous", "applicable", "source_type_unknown",
+            "有材料的来源类型未知，无法确认批次号/序列号是否来自实拍图。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "photo_evidence",
+        "批次号/序列号均由实拍图作证。", refs,
+    )
+
+
+def _judge_r007(context, view, evidence_index, artifact):
+    """R007：包装上标为“型号”的字段须与 declared_model 一致。"""
+    declared = normalize_text(_metadata(context, "declared_model"))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_model_unknown",
+            "申报信息没有给出 declared_model，无法比对。", [],
+        )
+    field = _field(
+        view, evidence_index, ("model", "main_model"), ("型号", "主型号"),
+    )
+    if field["status"] == FACT_OBSERVED:
+        if model_key(field["value"]) == model_key(declared):
+            return _decision(
+                "pass", "applicable", "model_matches",
+                "包装型号 {} 与申报型号 {} 按总则归一化后一致。".format(field["value"], declared),
+                field["refs"],
+            )
+        return _decision(
+            "reject", "applicable", "model_mismatch",
+            "包装型号 {} 与申报型号 {} 不一致。".format(field["value"], declared),
+            field["refs"],
+        )
+    return _field_block(field, "model", "包装型号")
+
+
+def _component_models(value):
+    """Collect the component model strings from a declared/observed component list."""
+    found = set()
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, bool):
+            continue
+        if isinstance(item, dict):
+            for key in ("model", "model_id", "component_model", "value"):
+                if key in item:
+                    stack.append(item[key])
+            continue
+        if isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+            continue
+        text = normalize_text(item)
+        if not text:
+            continue
+        for part in re.split(r"[/、,，;；\s]+", text):
+            part = part.strip()
+            if part:
+                found.add(part)
+    return found
+
+
+def _judge_r008(context, view, evidence_index, artifact):
+    """R008：套装外包装列出的组件型号集合须等于申报的组件型号集合。"""
+    declared = _component_models(_metadata(
+        context, "declared_component_models", "declared_components", "component_models",
+    ))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_components_unknown",
+            "任务没有给出申报的组件型号集合，无法核对套装覆盖。", [],
+        )
+
+    observed = set()
+    unreadable = False
+    refs = []
+    for key in ("component_models", "component_model", "components", "bundle_models"):
+        for fact in view["facts"].get(key) or []:
+            refs.extend(_evidence_refs([fact], evidence_index))
+            if fact.get("status") == FACT_OBSERVED:
+                observed |= _component_models(fact.get("value"))
+            elif fact.get("status") == FACT_UNREADABLE:
+                unreadable = True
+    for text, evidence_id, _material in _text_lines(evidence_index):
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            continue
+        if normalize_text(match.group("label")) not in ("组件型号", "组件", "套装组件", "组件清单"):
+            continue
+        refs.append(evidence_id)
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable = True
+            continue
+        observed |= _component_models(value)
+
+    if not observed:
+        if unreadable:
+            return _decision(
+                "ambiguous", "applicable", "component_list_unknown",
+                "组件型号列表不可读，无法核对套装覆盖。", sorted(set(refs)),
+            )
+        return _decision(
+            "ambiguous", "applicable", "component_list_unknown",
+            "包装上没有可判读的组件型号列表，无法核对套装覆盖。", sorted(set(refs)),
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "component_list_unknown",
+            "组件型号列表不完整可见，无法确认覆盖是否齐全。", sorted(set(refs)),
+        )
+
+    declared_keys = {model_key(model) for model in declared}
+    observed_keys = {model_key(model) for model in observed}
+    missing = sorted(declared_keys - observed_keys)
+    extra = sorted(observed_keys - declared_keys)
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append("缺少 " + "、".join(missing))
+        if extra:
+            parts.append("多出 " + "、".join(extra))
+        return _decision(
+            "reject", "applicable", "component_model_mismatch",
+            "组件型号集合与申报不一致：{}。".format("；".join(parts)), sorted(set(refs)),
+        )
+    return _decision(
+        "pass", "applicable", "components_match",
+        "组件型号集合与申报一致（{}）。".format("、".join(sorted(declared))), sorted(set(refs)),
+    )
+
+
+def _judge_r009(context, view, evidence_index, artifact):
+    """R009：独立销售的多件商品，每件须有可读且互不相同的序列号。"""
+    quantity = _number(_metadata(
+        context, "declared_quantity", "declared_item_count", "item_count",
+    ))
+    if quantity is None or quantity < 1 or quantity != int(quantity):
+        return _decision(
+            "ambiguous", "unknown", "declared_quantity_unknown",
+            "任务没有给出可用的申报数量，无法核对序列号个数。", [],
+        )
+    quantity = int(quantity)
+    if quantity <= 1:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "申报数量为 {}，不是多件独立销售商品，本条不适用。".format(quantity), [],
+        )
+
+    values = []
+    refs = []
+    unreadable = False
+    for key in ("serial_number", "serial_no", "serial"):
+        for fact in view["facts"].get(key) or []:
+            refs.extend(_evidence_refs([fact], evidence_index))
+            if fact.get("status") == FACT_OBSERVED:
+                value = normalize_text(fact.get("value"))
+                if value:
+                    values.append(value)
+            elif fact.get("status") == FACT_UNREADABLE:
+                unreadable = True
+    for text, evidence_id, _material in _text_lines(evidence_index):
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            continue
+        if normalize_text(match.group("label")) not in ("序列号", "S/N", "SN", "序列号(S/N)"):
+            continue
+        refs.append(evidence_id)
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable = True
+            continue
+        values.append(normalize_text(value))
+
+    unique = sorted(set(values))
+    if len(values) != len(unique):
+        duplicates = sorted({value for value in values if values.count(value) > 1})
+        return _decision(
+            "reject", "applicable", "serial_number_duplicate",
+            "序列号重复出现：{}。".format("、".join(duplicates)), sorted(set(refs)),
+        )
+    if len(unique) < quantity:
+        if unreadable:
+            return _decision(
+                "ambiguous", "applicable", "serial_number_unreadable",
+                "有序列号不可读，无法确认 {} 件商品各有可读序列号。".format(quantity),
+                sorted(set(refs)),
+            )
+        return _decision(
+            "reject", "applicable", "serial_number_missing",
+            "只读到 {} 个序列号，少于申报的 {} 件。".format(len(unique), quantity),
+            sorted(set(refs)),
+        )
+    if len(unique) > quantity:
+        return _decision(
+            "reject", "applicable", "serial_number_mismatch",
+            "读到 {} 个不同序列号，多于申报的 {} 件。".format(len(unique), quantity),
+            sorted(set(refs)),
+        )
+    return _decision(
+        "pass", "applicable", "serial_numbers_unique",
+        "{} 件商品的序列号均可读且互不相同。".format(quantity), sorted(set(refs)),
+    )
+
+
+def _judge_r010(context, view, evidence_index, artifact):
+    """R010：declared_model 必须匹配“主型号”，不能只出现在“兼容型号”里。"""
+    main = _field(
+        view, evidence_index, ("model", "main_model", "primary_model"), ("主型号",),
+    )
+    compatible = _field(
+        view, evidence_index,
+        ("model_compatible", "compatible_models", "compatible_model"), ("兼容型号",),
+    )
+    if main["status"] in (FACT_ABSENT, FACT_UNKNOWN) and compatible["status"] in (FACT_ABSENT, FACT_UNKNOWN):
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "包装没有列出主型号与兼容型号，本条不适用。", [],
+        )
+
+    declared = normalize_text(_metadata(context, "declared_model"))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_model_unknown",
+            "申报信息没有给出 declared_model，无法判断主型号是否匹配。", [],
+        )
+
+    refs = main["refs"] + compatible["refs"]
+    if main["status"] == FACT_OBSERVED:
+        if model_key(main["value"]) == model_key(declared):
+            return _decision(
+                "pass", "applicable", "main_model_matches",
+                "申报型号 {} 与主型号 {} 一致。".format(declared, main["value"]), refs,
+            )
+        if compatible["status"] == FACT_OBSERVED and any(
+            model_key(value) == model_key(declared) for value in compatible["values"]
+        ):
+            return _decision(
+                "reject", "applicable", "declared_model_in_compatible",
+                "申报型号 {} 只出现在兼容型号列表里，主型号是 {}，不满足“主型号须匹配”。".format(
+                    declared, main["value"],
+                ),
+                refs,
+            )
+        return _decision(
+            "reject", "applicable", "main_model_mismatch",
+            "主型号 {} 与申报型号 {} 不一致。".format(main["value"], declared), refs,
+        )
+
+    if main["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "main_model_unreadable",
+            "主型号不可读，不能用兼容型号或申报型号补图像中不可读的事实。", refs,
+        )
+    if main["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "main_model_conflict",
+            "多份材料给出的主型号不一致（{}），无法确定以哪一份为准。".format(
+                "、".join(main["values"])
+            ),
+            refs,
+        )
+    return _decision(
+        "reject", "applicable", "main_model_missing",
+        "包装只列出兼容型号，没有可判读的主型号字段。", refs,
+    )
+
+
+def _judge_r011(context, view, evidence_index, artifact):
+    """R011：使用 old_model 时，证明文件须写明 old_model → declared_model 的替代关系。"""
+    old = _field(
+        view, evidence_index, ("old_model", "legacy_model", "old_model_number"),
+        ("旧型号", "原型号"),
+    )
+    if old["status"] == FACT_ABSENT:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "包装没有使用 old_model，本条不适用。", [],
+        )
+    if old["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "old_model_unreadable",
+            "旧型号不可读，无法核对替代关系。", old["refs"],
+        )
+    declared = normalize_text(_metadata(context, "declared_model"))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_model_unknown",
+            "申报信息没有给出 declared_model，无法核对替代关系。", old["refs"],
+        )
+
+    certificates = _materials_with_role(context, _CERTIFICATE_ROLES)
+    if not certificates:
+        return _decision(
+            "reject", "applicable", "certificate_not_submitted",
+            "包装使用了旧型号 {}，但没有提交证明文件，无法证明替代关系。".format(
+                old["value"] or "、".join(old["values"]),
+            ),
+            old["refs"],
+        )
+
+    old_value = old["value"] or (old["values"][0] if old["values"] else "")
+    for text in _text_lines(evidence_index):
+        if text[2] not in certificates:
+            continue
+        body = text[0]
+        if model_key(old_value) not in model_key(body) or model_key(declared) not in model_key(body):
+            continue
+        if _SUBSTITUTION_VERB.search(body) is None:
+            continue
+        if model_key(body).find(model_key(old_value)) < model_key(body).find(model_key(declared)):
+            return _decision(
+                "pass", "applicable", "substitution_relation_found",
+                "证明文件写明 {} 替代为 {}。".format(old_value, declared),
+                sorted(set(old["refs"] + [text[1]])),
+            )
+        return _decision(
+            "reject", "applicable", "substitution_direction_invalid",
+            "证明文件的替代方向与旧型号到申报型号的关系相反。",
+            sorted(set(old["refs"] + [text[1]])),
+        )
+
+    return _decision(
+        "reject", "applicable", "no_substitution_relation",
+        "证明文件没有明确写出 {} 到 {} 的一对一替代关系。".format(old_value, declared),
+        sorted(set(old["refs"] + _material_refs(evidence_index, certificates))),
+    )
+
+
+def _judge_r012(context, view, evidence_index, artifact):
+    """R012：型号含 0/1 时按字符身份匹配，不接受 O/I 替代。"""
+    declared = normalize_text(_metadata(context, "declared_model"))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_model_unknown",
+            "申报信息没有给出 declared_model，无法比对相似字符。", [],
+        )
+    field = _field(
+        view, evidence_index, ("model", "main_model"), ("型号", "主型号"),
+    )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "model_unreadable",
+            "型号区域不可读，无法区分 0/O 或 1/I，按证据不足处理。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "model_missing",
+            "没有可判读的包装型号，无法核对相似字符。", field["refs"],
+        )
+
+    value = field["value"]
+    digits = ("0", "1")
+    if not any(char in declared for char in digits) and not any(char in value for char in digits):
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "申报型号与包装型号都不含数字 0 或 1，本条不适用。", field["refs"],
+        )
+    if model_key(value) == model_key(declared):
+        return _decision(
+            "pass", "applicable", "characters_match",
+            "包装型号 {} 与申报型号 {} 按字符身份一致。".format(value, declared), field["refs"],
+        )
+    return _decision(
+        "reject", "applicable", "similar_character_mismatch",
+        "包装型号 {} 与申报型号 {} 不一致；0/1 与字母 O/I 不等价。".format(value, declared),
+        field["refs"],
+    )
+
+
+# --------------------------------------------------------------------------
+# F08 证明文件结构与时效（R043–R048）
+# --------------------------------------------------------------------------
+
+_CERTIFICATE_NUMBER_LABELS = (
+    "材料编号", "材料号", "编号", "Material No", "Material No.", "Material",
+)
+_ISSUE_DATE_LABELS = ("签发日", "签发日期", "发证日期", "出证日期", "签发")
+_DOCUMENT_VERSION_LABELS = (
+    "版本", "文件版本", "证明文件版本", "版本号", "文档版本",
+)
+_VOID_TEXT = re.compile(r"作废|VOID|CANCELLED|撤销", re.IGNORECASE)
+
+
+def _certificate_materials(context):
+    """Submitted proof-document materials, lowest source page first."""
+    found = []
+    for item in context.get("materials") or []:
+        role = item.get("role") or item.get("material_role")
+        if role in _CERTIFICATE_ROLES and item.get("material_id"):
+            found.append(item)
+    found.sort(key=lambda item: (
+        item.get("page_index") if isinstance(item.get("page_index"), int) else 10 ** 6,
+        str(item.get("material_id")),
+    ))
+    return found
+
+
+def _material_field(view, evidence_index, material_id, keys, labels):
+    """Read one field inside one material; text hits keep their evidence id."""
+    values = []
+    refs = set()
+    unreadable = False
+    bare_mask = None
+    for key in keys:
+        for fact in view["facts"].get(key) or []:
+            owners = _fact_material_ids(fact, evidence_index)
+            if owners and material_id not in owners:
+                continue
+            refs.update(_evidence_refs([fact], evidence_index))
+            status = fact.get("status")
+            if status == FACT_OBSERVED:
+                value = normalize_text(fact.get("value"))
+                if value:
+                    values.append(value)
+            elif status == FACT_UNREADABLE:
+                unreadable = True
+    for text, evidence_id, owner in _text_lines(evidence_index):
+        if owner != material_id:
+            continue
+        match = _FIELD_LINE.match(text)
+        if match is None:
+            if bare_mask is None and _is_unreadable(text):
+                bare_mask = evidence_id
+            continue
+        if normalize_text(match.group("label")) not in labels:
+            continue
+        value = match.group("value").strip()
+        if _is_unreadable(value):
+            unreadable = True
+            refs.add(evidence_id)
+            continue
+        values.append(normalize_text(value))
+        refs.add(evidence_id)
+
+    if not values and not unreadable and bare_mask is not None:
+        # A bare mask stands for one whole unreadable field line: treat it as
+        # this field when the label never shows up.
+        unreadable = True
+        refs.add(bare_mask)
+
+    unique = sorted(set(values))
+    if unique:
+        status = FACT_OBSERVED
+    elif unreadable:
+        status = FACT_UNREADABLE
+    else:
+        status = FACT_ABSENT
+    return {
+        "status": status,
+        "value": unique[0] if len(unique) == 1 else None,
+        "values": unique,
+        "refs": sorted(refs),
+        "unreadable": unreadable,
+    }
+
+
+def _combine_fields(fields, *, multiple_ok=False):
+    """Merge per-material reads; several distinct values are a conflict unless
+    the rule explicitly allows a list (覆盖型号)."""
+    values = []
+    refs = set()
+    unreadable = False
+    for field in fields:
+        values.extend(field["values"])
+        refs.update(field["refs"])
+        unreadable = unreadable or field["unreadable"]
+    unique = sorted(set(values))
+    if len(unique) > 1 and not multiple_ok:
+        status = "conflict"
+    elif unique:
+        status = FACT_OBSERVED
+    elif unreadable:
+        status = FACT_UNREADABLE
+    else:
+        status = FACT_ABSENT
+    return {
+        "status": status,
+        "value": unique[0] if len(unique) == 1 else None,
+        "values": unique,
+        "refs": sorted(refs),
+        "unreadable": unreadable,
+    }
+
+
+def _certificate_field(context, view, evidence_index, keys, labels, *, multiple_ok=False):
+    """Aggregate one proof-document field across every submitted certificate page."""
+    materials = _certificate_materials(context)
+    by_material = {
+        item["material_id"]: _material_field(view, evidence_index, item["material_id"], keys, labels)
+        for item in materials
+    }
+    combined = _combine_fields(list(by_material.values()), multiple_ok=multiple_ok)
+    combined["by_material"] = by_material
+    combined["materials"] = [item["material_id"] for item in materials]
+    return combined
+
+
+def _certificate_not_submitted(what):
+    return _decision(
+        "ambiguous", "applicable", "certificate_not_submitted",
+        "任务没有提交证明文件，无法核验{}，按证据不足处理。".format(what), [],
+    )
+
+
+def _first_certificate_page(materials):
+    pages = [
+        item.get("page_index") for item in materials
+        if isinstance(item.get("page_index"), int)
+    ]
+    return min(pages) if pages else None
+
+
+def _judge_r043(context, view, evidence_index, artifact):
+    """R043：证明文件首页须有非空“材料编号”字段。"""
+    materials = _certificate_materials(context)
+    if not materials:
+        return _certificate_not_submitted("首页材料编号")
+
+    field = _certificate_field(
+        context, view, evidence_index,
+        ("certificate_no", "material_number"), _CERTIFICATE_NUMBER_LABELS,
+    )
+    if field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "certificate_number_conflict",
+            "多份证明文件给出不同的材料编号（{}），无法确定哪一份有效。".format(
+                "、".join(field["values"])
+            ),
+            field["refs"],
+        )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "certificate_number_unreadable",
+            "证明文件材料编号区域不可读，不能确认首页是否存在该字段。", field["refs"],
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "certificate_number_missing",
+            "完整清晰的检查范围内，证明文件首页没有“材料编号”字段。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "certificate_number_unknown",
+            "证明文件材料编号的抽取状态未知，无法确认首页编号。", field["refs"],
+        )
+
+    first_page = _first_certificate_page(materials)
+    first_values = field["values"]
+    if first_page is not None:
+        first_values = sorted({
+            value
+            for item in materials
+            if item.get("page_index") == first_page
+            for value in field["by_material"][item["material_id"]]["values"]
+        })
+    if not first_values:
+        return _decision(
+            "reject", "applicable", "certificate_number_not_on_first_page",
+            "材料编号只出现在证明文件第 {} 页之后，首页没有该字段。".format(first_page or 1),
+            field["refs"],
+        )
+    return _decision(
+        "pass", "applicable", "certificate_number_valid",
+        "证明文件首页有非空材料编号“{}”。".format(first_values[0]), field["refs"],
+    )
+
+
+def _judge_r044(context, view, evidence_index, artifact):
+    """R044：有效期合法且有序，审核基准日落在闭区间内。"""
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("证明文件有效期")
+
+    valid_from = _certificate_field(
+        context, view, evidence_index,
+        ("valid_from", "valid_start", "effective_from"), ("有效起始日", "起始日"),
+    )
+    valid_to = _certificate_field(
+        context, view, evidence_index,
+        ("valid_to", "valid_end", "effective_to", "deadline_date"),
+        ("有效截止日", "截止日"),
+    )
+    refs = valid_from["refs"] + valid_to["refs"]
+
+    if valid_from["status"] == "conflict" or valid_to["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "validity_conflict",
+            "证明文件给出多组不同的有效期，无法确定以哪一组为准。", refs,
+        )
+    if valid_from["status"] == FACT_UNREADABLE or valid_to["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "validity_unreadable",
+            "证明文件的有效期日期因图像质量无法读清，按证据不足处理。", refs,
+        )
+    missing = [
+        name for name, field in (("有效起始日", valid_from), ("有效截止日", valid_to))
+        if field["status"] != FACT_OBSERVED
+    ]
+    if missing:
+        return _decision(
+            "reject", "applicable", "validity_field_missing",
+            "证明文件缺少 {} 字段。".format("、".join(missing)), refs,
+        )
+
+    start_ok, start = parse_calendar_date(valid_from["values"][0])
+    end_ok, end = parse_calendar_date(valid_to["values"][0])
+    if not start_ok or not end_ok or start is None or end is None:
+        bad = valid_from["values"][0] if (not start_ok or start is None) else valid_to["values"][0]
+        if start_ok and end_ok:
+            return _decision(
+                "reject", "applicable", "validity_invalid_date",
+                "有效期日期 {} 不是合法公历日期。".format(bad), refs,
+            )
+        return _decision(
+            "reject", "applicable", "validity_invalid_format",
+            "有效期日期 {} 不是 YYYY-MM-DD 形式。".format(bad), refs,
+        )
+    if start > end:
+        return _decision(
+            "reject", "applicable", "validity_order_invalid",
+            "有效起始日 {} 晚于有效截止日 {}。".format(start.isoformat(), end.isoformat()),
+            refs,
+        )
+
+    review_ok, review = parse_calendar_date(context.get("review_date"))
+    if not review_ok or review is None:
+        return _decision(
+            "ambiguous", "applicable", "review_date_unknown",
+            "任务没有给出可判读的审核基准日期，无法判断有效期是否覆盖。", refs,
+        )
+    if review < start or review > end:
+        return _decision(
+            "reject", "applicable", "validity_not_in_period",
+            "审核基准日 {} 不在有效期 {} 至 {} 内（闭区间）。".format(
+                review.isoformat(), start.isoformat(), end.isoformat()
+            ),
+            refs,
+        )
+    return _decision(
+        "pass", "applicable", "validity_valid",
+        "有效期 {} 至 {} 合法有序，包含审核基准日 {}（含端点）。".format(
+            start.isoformat(), end.isoformat(), review.isoformat()
+        ),
+        refs,
+    )
+
+
+def _covered_model_tokens(values):
+    tokens = []
+    for value in values:
+        for part in re.split(r"[、,，;；/\s]+", value):
+            part = part.strip()
+            if part:
+                tokens.append(part)
+    return tokens
+
+
+def _judge_r045(context, view, evidence_index, artifact):
+    """R045：覆盖型号须逐项列出完整型号并包含 declared_model。"""
+    declared = normalize_text(_metadata(context, "declared_model", "model"))
+    if not declared:
+        return _decision(
+            "ambiguous", "unknown", "declared_model_unknown",
+            "申报信息没有给出 declared_model，无法核对覆盖型号。", [],
+        )
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("覆盖型号")
+
+    field = _certificate_field(
+        context, view, evidence_index,
+        ("covered_models", "covered_model"), ("覆盖型号",), multiple_ok=True,
+    )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "covered_model_unreadable",
+            "证明文件覆盖型号区域不可读，无法确认是否覆盖申报型号。", field["refs"],
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "covered_model_missing",
+            "完整清晰的检查范围内，证明文件没有“覆盖型号”字段。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "covered_model_unknown",
+            "覆盖型号的抽取状态未知，无法确认是否覆盖申报型号。", field["refs"],
+        )
+
+    models = _covered_model_tokens(field["values"])
+    if not models:
+        return _decision(
+            "reject", "applicable", "covered_model_missing",
+            "证明文件的“覆盖型号”字段为空。", field["refs"],
+        )
+    wildcards = [model for model in models if _is_wildcard_model(model) or "全部" in model]
+    if wildcards:
+        return _decision(
+            "reject", "applicable", "covered_model_wildcard",
+            "覆盖型号 {} 使用了通配符、系列名或“全部型号”写法，不满足逐项列出的要求。".format(
+                "、".join(wildcards)
+            ),
+            field["refs"],
+        )
+    if not any(model_key(model) == model_key(declared) for model in models):
+        return _decision(
+            "reject", "applicable", "covered_model_not_covered",
+            "证明文件覆盖型号（{}）不含申报型号 {}。".format("、".join(models), declared),
+            field["refs"],
+        )
+    return _decision(
+        "pass", "applicable", "covered_models_valid",
+        "证明文件逐项列出覆盖型号（{}），包含申报型号 {}。".format(
+            "、".join(models), declared
+        ),
+        field["refs"],
+    )
+
+
+def _judge_r046(context, view, evidence_index, artifact):
+    """R046：清晰作废标记优先判 reject；模糊不可确认判 ambiguous。"""
+    materials = _certificate_materials(context)
+    if not materials:
+        return _certificate_not_submitted("作废状态")
+
+    wanted = {item["material_id"] for item in materials}
+    refs = []
+    voided = None
+    unreadable = False
+    for fact in view["facts"].get("void_mark") or []:
+        owners = _fact_material_ids(fact, evidence_index)
+        if owners and not (owners & wanted):
+            continue
+        refs.extend(_evidence_refs([fact], evidence_index))
+        status = fact.get("status")
+        if status == FACT_OBSERVED:
+            if as_bool(fact.get("value")) is True:
+                voided = True
+            elif voided is None:
+                voided = False
+        elif status == FACT_UNREADABLE:
+            unreadable = True
+    if voided is None:
+        seen_text = False
+        for text, evidence_id, owner in _text_lines(evidence_index):
+            if owner not in wanted:
+                continue
+            seen_text = True
+            if _VOID_TEXT.search(text):
+                voided = True
+                refs.append(evidence_id)
+                break
+        if voided is None and seen_text:
+            # The page was read and clearly carries no 作废 marker.
+            voided = False
+
+    if voided is True:
+        return _decision(
+            "reject", "applicable", "certificate_voided",
+            "证明文件出现清晰的“作废”标记，不论有效期是否覆盖审核日均不符合。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "void_mark_unreadable",
+            "证明文件的作废标记不可读，无法确认其状态，按证据不足处理。", refs,
+        )
+    if voided is False:
+        return _decision(
+            "pass", "applicable", "certificate_active",
+            "证明文件未出现作废标记，处于有效状态。", refs,
+        )
+    return _decision(
+        "ambiguous", "applicable", "void_mark_unknown",
+        "没有可判读的作废状态信息，无法确认证明文件是否作废。", refs,
+    )
+
+
+def _judge_r047(context, view, evidence_index, artifact):
+    """R047：证明文件版本须与 required_document_version 完全一致。"""
+    required = normalize_text(_metadata(
+        context, "required_document_version", "required_version", "document_version",
+    ))
+    if not required:
+        return _decision(
+            "ambiguous", "applicable", "required_document_version_unknown",
+            "任务没有给出 required_document_version，无法核对文件版本。", [],
+        )
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("文件版本")
+
+    field = _certificate_field(
+        context, view, evidence_index,
+        ("document_version", "version"), _DOCUMENT_VERSION_LABELS,
+    )
+    if field["status"] == "conflict":
+        return _decision(
+            "ambiguous", "applicable", "document_version_conflict",
+            "证明文件给出多个不同版本（{}），无法确定以哪一份为准。".format(
+                "、".join(field["values"])
+            ),
+            field["refs"],
+        )
+    if field["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "document_version_unreadable",
+            "证明文件的版本字段不可读，无法与申报版本比对。", field["refs"],
+        )
+    if field["status"] == FACT_ABSENT:
+        return _decision(
+            "reject", "applicable", "document_version_missing",
+            "完整清晰的检查范围内，证明文件没有“版本”字段。", field["refs"],
+        )
+    if field["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "document_version_unknown",
+            "证明文件版本的抽取状态未知，无法与申报版本比对。", field["refs"],
+        )
+
+    if field["value"] == required:
+        return _decision(
+            "pass", "applicable", "document_version_matches",
+            "证明文件版本“{}”与 required_document_version 完全一致。".format(
+                field["value"]
+            ),
+            field["refs"],
+        )
+    return _decision(
+        "reject", "applicable", "document_version_mismatch",
+        "证明文件版本“{}”与申报要求的“{}”不一致；版本高低不自动代表可替代。".format(
+            field["value"], required
+        ),
+        field["refs"],
+    )
+
+
+def _judge_r048(context, view, evidence_index, artifact):
+    """R048：撤回日之前按有效期判断；当天及之后 reject；撤回早于签发 ambiguous。"""
+    withdrawal_text = normalize_text(_metadata(
+        context, "withdrawal_date", "withdraw_date", "revocation_date",
+    ))
+    if not withdrawal_text:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "任务没有提供撤回日期的证明文件，本规则不施加约束。", [],
+        )
+    withdrawal_ok, withdrawal = parse_calendar_date(withdrawal_text)
+    if not withdrawal_ok or withdrawal is None:
+        return _decision(
+            "ambiguous", "applicable", "withdrawal_date_invalid",
+            "撤回日期“{}”不是合法公历日期，无法判断边界。".format(withdrawal_text), [],
+        )
+    if not _certificate_materials(context):
+        return _certificate_not_submitted("撤回日期与签发日的关系")
+
+    issue = _certificate_field(
+        context, view, evidence_index,
+        ("issue_date", "issued_date", "sign_date"), _ISSUE_DATE_LABELS,
+    )
+    if issue["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "issue_date_unreadable",
+            "证明文件签发日不可读，无法判断撤回日是否早于签发日。", issue["refs"],
+        )
+    if issue["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "issue_date_unknown",
+            "没有可判读的证明文件签发日，无法判断撤回日是否早于签发日。", issue["refs"],
+        )
+    issued_ok, issued = parse_calendar_date(issue["value"])
+    if not issued_ok or issued is None:
+        return _decision(
+            "ambiguous", "applicable", "issue_date_invalid",
+            "证明文件签发日“{}”不是合法公历日期。".format(issue["value"]), issue["refs"],
+        )
+    if withdrawal < issued:
+        return _decision(
+            "ambiguous", "applicable", "withdrawal_before_issue",
+            "撤回日 {} 早于签发日 {}，规则定义的时间关系自相矛盾。".format(
+                withdrawal.isoformat(), issued.isoformat()
+            ),
+            issue["refs"],
+        )
+
+    review_ok, review = parse_calendar_date(context.get("review_date"))
+    if not review_ok or review is None:
+        return _decision(
+            "ambiguous", "applicable", "review_date_unknown",
+            "任务没有给出可判读的审核基准日期，无法判断是否已到撤回日。",
+            issue["refs"],
+        )
+    if review >= withdrawal:
+        return _decision(
+            "reject", "applicable", "after_withdrawal",
+            "审核基准日 {} 不早于撤回日 {}，证明文件当天及之后不再有效。".format(
+                review.isoformat(), withdrawal.isoformat()
+            ),
+            issue["refs"],
+        )
+
+    valid_from = _certificate_field(
+        context, view, evidence_index,
+        ("valid_from", "valid_start", "effective_from"), ("有效起始日", "起始日"),
+    )
+    valid_to = _certificate_field(
+        context, view, evidence_index,
+        ("valid_to", "valid_end", "effective_to", "deadline_date"),
+        ("有效截止日", "截止日"),
+    )
+    refs = issue["refs"] + valid_from["refs"] + valid_to["refs"]
+    if valid_from["status"] == FACT_UNREADABLE or valid_to["status"] == FACT_UNREADABLE:
+        return _decision(
+            "ambiguous", "applicable", "validity_unreadable",
+            "撤回日之前仍需核对有效期，但有效期日期不可读，按证据不足处理。", refs,
+        )
+    if valid_from["status"] != FACT_OBSERVED or valid_to["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "validity_missing",
+            "撤回日之前仍需核对有效期，但证明文件缺少有效起始日或有效截止日。", refs,
+        )
+    start_ok, start = parse_calendar_date(valid_from["values"][0])
+    end_ok, end = parse_calendar_date(valid_to["values"][0])
+    if not start_ok or not end_ok or start is None or end is None:
+        return _decision(
+            "ambiguous", "applicable", "validity_invalid_date",
+            "撤回日之前仍需核对有效期，但有效期日期不是合法公历日期，无法判断。", refs,
+        )
+    if review < start or review > end:
+        return _decision(
+            "reject", "applicable", "validity_not_in_period",
+            "审核基准日 {} 早于撤回日 {}，但不在有效期 {} 至 {} 内。".format(
+                review.isoformat(), withdrawal.isoformat(), start.isoformat(), end.isoformat()
+            ),
+            refs,
+        )
+    return _decision(
+        "pass", "applicable", "valid_before_withdrawal",
+        "审核基准日 {} 早于撤回日 {}，且有效期 {} 至 {} 覆盖该日期。".format(
+            review.isoformat(), withdrawal.isoformat(), start.isoformat(), end.isoformat()
+        ),
+        refs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# F09 跨材料关系核验（R049–R054）
+#
+# 这一族的输入天然跨材料：包装、证明文件、申报 metadata 各给一部分事实。
+# 三个约定：
+#   * 包装侧只读 package_photos / tag_photos，证明侧只读 certificate_pages，
+#     申报侧只读 metadata，绝不拿一侧的值顶替另一侧；
+#   * 两方已读出不同值就是“确证不满足”，优先判 reject；只有确认不了时才 ambiguous；
+#   * R050 的组件表与 R052 的规格表目前没有类型化键，先按“组件 → 型号”“型号 → 规格”
+#     的行文本解析（含组件表矩阵：只有行列标签、配对被黑点遮挡时判 ambiguous）。
+
+_COMPONENT_PAIR = re.compile(
+    r"^(?:组件\s*)?(?P<component>[A-Za-z][A-Za-z0-9_]{0,7})\s*"
+    r"(?:→|->|=>|：|:)\s*(?P<model>.*)$"
+)
+_SPEC_PAIR = re.compile(
+    r"^(?:型号\s*[:：]?\s*)?(?P<model>[A-Za-z][A-Za-z0-9\-]*)\s*"
+    r"(?:→|->|=>|：|:)\s*"
+    r"(?P<spec>\d+(?:\.\d+)?\s*(?:ml|mL|ML|l|L|g|kg|cm|mm|毫升|升|克|千克|厘米|毫米))\s*$",
+    re.IGNORECASE,
+)
+_BATCH_RANGE = re.compile(
+    r"批次(?:号)?\s*(?:区间|范围)\s*[:：]?\s*(\d+)\s*"
+    r"(?:-|–|—|~|～|至)\s*(\d+)"
+)
+_SPEC_UNITS = {
+    "ml": "ml", "毫升": "ml",
+    "l": "l", "升": "l",
+    "g": "g", "克": "g",
+    "kg": "kg", "千克": "kg",
+    "cm": "cm", "厘米": "cm",
+    "mm": "mm", "毫米": "mm",
+}
+_APPENDIX_MODEL_LABELS = ("附图型号", "附图 型号", "证明附图型号", "附图主型号")
+_APPENDIX_NUMBER_LABELS = ("附图材料编号", "附图 材料编号", "证明附图材料编号", "附图编号")
+_CONTACT_LABELS = ("联系方", "联系方名称", "联系人", "公司名称", "主体名称", "供应商")
+_SPEC_LABELS = ("规格", "包装规格", "产品规格", "净含量")
+
+
+def _package_materials(context):
+    return [
+        item for item in (context.get("materials") or [])
+        if isinstance(item, dict) and item.get("role") in _PACKAGE_ROLES
+        and isinstance(item.get("material_id"), str)
+    ]
+
+
+def _first_page_materials(materials):
+    if not materials:
+        return []
+    page = _first_certificate_page(materials)
+    if page is None:
+        return materials[:1]
+    return [item for item in materials if item.get("page_index") == page]
+
+
+def _material_field_all(context, view, evidence_index, materials, keys, labels, *,
+                        multiple_ok=False):
+    """同一侧多份材料的同名字段合并；by_material 保留单材料结论。"""
+    per_material = [
+        _material_field(view, evidence_index, item["material_id"], keys, labels)
+        for item in materials
+    ]
+    combined = _combine_fields(per_material, multiple_ok=multiple_ok)
+    combined["by_material"] = {
+        item["material_id"]: result
+        for item, result in zip(materials, per_material)
+    }
+    combined["materials"] = [item["material_id"] for item in materials]
+    return combined
+
+
+def _package_field(context, view, evidence_index, keys, labels, *, multiple_ok=False):
+    return _material_field_all(
+        context, view, evidence_index, _package_materials(context), keys, labels,
+        multiple_ok=multiple_ok,
+    )
+
+
+def _first_page_field(context, view, evidence_index, keys, labels):
+    materials = _certificate_materials(context)
+    if not materials:
+        return {"status": FACT_ABSENT, "value": None, "values": [], "refs": [],
+                "unreadable": False, "by_material": {}, "materials": []}
+    first = _first_page_materials(materials)
+    return _material_field_all(context, view, evidence_index, first, keys, labels)
+
+
+def _side_segments(evidence_index, materials):
+    """只取这些材料上的行文本（按材料、页、文本稳定排序）。"""
+    wanted = {item["material_id"] for item in materials if item.get("material_id")}
+    return [
+        (text, evidence_id, material_id)
+        for text, evidence_id, material_id in _text_lines(evidence_index)
+        if material_id in wanted
+    ]
+
+
+def _component_pairs(context, evidence_index):
+    """从证明文件正文恢复“组件 → 型号”配对。"""
+    pairs = {}
+    unreadable = set()
+    refs = []
+    for text, evidence_id, _material_id in _side_segments(
+            evidence_index, _certificate_materials(context)):
+        match = _COMPONENT_PAIR.match(text.strip())
+        if match is None:
+            continue
+        component = match.group("component").strip()
+        model = match.group("model").strip()
+        if not component or not model:
+            continue
+        if _is_unreadable(model):
+            unreadable.add(component)
+            refs.append(evidence_id)
+            continue
+        pairs[component] = model
+        refs.append(evidence_id)
+    return pairs, unreadable, refs
+
+
+def _declared_components(context):
+    raw = _metadata(context, "declared_components", "components", "component_list")
+    result = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        component = normalize_text(item.get("component_id") or item.get("id") or "")
+        model = normalize_text(item.get("model") or item.get("model_number") or "")
+        if component:
+            result.append((component, model))
+    return result
+
+
+def _judge_r049(context, view, evidence_index, artifact):
+    """R049：包装、证明首页、商品申报的材料编号须三方一致。"""
+    package = _package_field(
+        context, view, evidence_index,
+        ("material_number",), ("材料编号", "材料号", "编号"),
+    )
+    certificate = _first_page_field(
+        context, view, evidence_index,
+        ("certificate_no", "material_number"), _CERTIFICATE_NUMBER_LABELS,
+    )
+    declared = normalize_text(_metadata(
+        context, "material_number", "declared_material_number", "material_no",
+    ))
+    refs = package["refs"] + certificate["refs"]
+
+    observed = {}
+    if package["status"] == FACT_OBSERVED:
+        observed["包装"] = package["value"]
+    if certificate["status"] == FACT_OBSERVED:
+        observed["证明首页"] = certificate["value"]
+    if declared:
+        observed["商品申报"] = declared
+    distinct = {model_key(value) for value in observed.values()}
+
+    if len(distinct) > 1:
+        return _decision(
+            "reject", "applicable", "material_number_mismatch",
+            "材料编号不一致：{}；本条要求包装、证明首页与商品申报三方一致。".format(
+                "、".join("{}={}".format(side, value) for side, value in sorted(observed.items()))
+            ),
+            refs,
+        )
+    if len(observed) < 3:
+        missing = [side for side in ("包装", "证明首页", "商品申报") if side not in observed]
+        unknown = []
+        if package["status"] == FACT_UNREADABLE or certificate["status"] == FACT_UNREADABLE:
+            unknown.append("面板不可读")
+        return _decision(
+            "ambiguous", "applicable", "material_number_incomplete",
+            "只读到 {}/3 方材料编号，缺少{}，无法确认三方一致（规则明确两方一致不算满足）。".format(
+                len(observed), "、".join(missing + unknown)
+            ),
+            refs,
+        )
+    return _decision(
+        "pass", "applicable", "material_number_consistent",
+        "包装、证明首页与商品申报的材料编号均为“{}”。".format(declared or package["value"]),
+        refs,
+    )
+
+
+_COMPONENT_PAIR_FACT = re.compile(
+    r"^\s*(?P<component>[^=：:]+?)\s*[=：:]\s*(?P<model>.+?)\s*$"
+)
+
+
+def _component_pair_facts(view, evidence_index):
+    """消费 B 的矩阵新格式：`component_model_pair` 事实，每格一条。
+
+    observed 值形如 `T2=P438`（组件 ID=型号）；斜纹格 status=unreadable 且
+    value=null。返回 `(pairs, hatched, refs, has_signal)`：
+    `has_signal=False` 表示 B 还没发这个 key，判定器应退回行文本解析。
+    """
+    facts = view["facts"].get("component_model_pair", [])
+    if not facts:
+        return {}, [], [], False
+    pairs = {}
+    hatched = []
+    refs = []
+    for item in facts:
+        for ref in item.get("evidence_refs") or []:
+            if ref in evidence_index:
+                refs.append(ref)
+        if item.get("status") == FACT_UNREADABLE or item.get("value") is None:
+            hatched.append(item)
+            continue
+        match = _COMPONENT_PAIR_FACT.match(normalize_text(item.get("value") or ""))
+        if match is None:
+            continue
+        component = match.group("component").strip()
+        model = match.group("model").strip()
+        if not component or not model or _is_unreadable(model):
+            hatched.append(item)
+            continue
+        pairs[component] = model
+    return pairs, hatched, sorted(set(refs)), True
+
+
+def _judge_r050(context, view, evidence_index, artifact):
+    """R050：证明组件表的 component_id 与型号配对须与申报清单逐项一致。
+
+    优先消费 B 的 `component_model_pair` 事实（矩阵每格一条：observed 值
+    `组件ID=型号`，斜纹格 unreadable + value=null），没有该 key 时才退回
+    `_component_pairs` 的行文本解析。判定顺序按 B 的口径：任何已知错配
+    （黑点配对不在申报清单、或申报配对所在格确认空白）→ reject；全对且
+    无斜纹 → pass；无已知错配但存在斜纹格（可能藏错配）→ ambiguous。
+    """
+    declared = _declared_components(context)
+    if not declared:
+        return _decision(
+            "ambiguous", "applicable", "declared_components_unknown",
+            "任务没有给出可判读的申报组件清单，无法逐项核对配对。", [],
+        )
+    pairs, hatched, refs, has_signal = _component_pair_facts(view, evidence_index)
+    if not has_signal:
+        pairs, unreadable, refs = _component_pairs(context, evidence_index)
+        if not pairs and not unreadable:
+            return _decision(
+                "ambiguous", "applicable", "component_pairing_unknown",
+                "证明文件里只看到组件号与型号标签，没有可判读的组件—型号配对，"
+                "按证据不足处理（矩阵式组件表需要把黑点/单元格位置一并输出）。", refs,
+            )
+        if unreadable:
+            hatched = [None]
+
+    declared_map = {component: model for component, model in declared}
+    mismatched = []
+    undeclared = []
+    for component, model in sorted(pairs.items()):
+        if component not in declared_map:
+            undeclared.append(component)
+        elif model_key(declared_map[component]) != model_key(model):
+            mismatched.append(
+                "{}（申报 {} / 证明 {}）".format(component, declared_map[component], model)
+            )
+    if mismatched:
+        return _decision(
+            "reject", "applicable", "component_model_mismatch",
+            "组件与型号配对不一致：{}；型号集合相同但对应到不同组件 ID 也不符合。".format(
+                "、".join(mismatched)
+            ),
+            refs,
+        )
+    if undeclared:
+        return _decision(
+            "reject", "applicable", "component_undeclared",
+            "证明文件多出申报清单里没有的组件：{}。".format("、".join(undeclared)), refs,
+        )
+    missing = [component for component in declared_map if component not in pairs]
+    if missing and not hatched:
+        return _decision(
+            "reject", "applicable", "component_missing",
+            "证明文件缺少申报组件：{}，要求逐项对应。".format("、".join(sorted(missing))), refs,
+        )
+    if hatched:
+        if missing:
+            return _decision(
+                "ambiguous", "applicable", "component_model_unreadable",
+                "存在斜纹（不可读）格，且申报组件 {} 没有配对记录，斜纹格可能隐藏"
+                "缺失或错配的配对，无法确认逐项一致。".format("、".join(sorted(missing))),
+                refs,
+            )
+        return _decision(
+            "ambiguous", "applicable", "component_model_unreadable",
+            "已读出的配对与申报一致，但矩阵存在斜纹（不可读）格，可能隐藏错配，"
+            "无法确认逐项一致。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "components_match",
+        "证明文件组件表与申报清单逐项一致（{} 项）。".format(len(declared_map)), refs,
+    )
+
+
+def _batch_int(value):
+    text = normalize_text(value)
+    if not text:
+        return None
+    text = text.lstrip("0") or "0"
+    if not text.isdigit():
+        return None
+    return int(text)
+
+
+def _judge_r051(context, view, evidence_index, artifact):
+    """R051：包装数字批次号须落在证明给出的数字闭区间内。"""
+    package = _package_field(
+        context, view, evidence_index, ("batch_number",), ("批次号", "生产批次", "批号"),
+    )
+    if package["status"] != FACT_OBSERVED:
+        if package["status"] == FACT_UNREADABLE:
+            return _decision(
+                "ambiguous", "applicable", "batch_number_unreadable",
+                "包装批次号不可读，无法与证明区间比较。", package["refs"],
+            )
+        return _decision(
+            "ambiguous", "applicable", "batch_number_unknown",
+            "没有读到包装批次号，无法与证明区间比较。", package["refs"],
+        )
+    batch = _batch_int(package["value"])
+    if batch is None:
+        return _decision(
+            "reject", "applicable", "batch_number_invalid",
+            "包装批次号“{}”不是非负整数，本条只接受数字批次号。".format(package["value"]),
+            package["refs"],
+        )
+
+    low_fact = _first_page_field(
+        context, view, evidence_index, ("batch_min", "batch_number_min"), ("批次下限",),
+    )
+    high_fact = _first_page_field(
+        context, view, evidence_index, ("batch_max", "batch_number_max"), ("批次上限",),
+    )
+    refs = package["refs"] + low_fact["refs"] + high_fact["refs"]
+    if low_fact["status"] == FACT_OBSERVED and high_fact["status"] == FACT_OBSERVED:
+        low, high = _batch_int(low_fact["value"]), _batch_int(high_fact["value"])
+    else:
+        low = high = None
+        for text, evidence_id, _material_id in _side_segments(
+                evidence_index, _certificate_materials(context)):
+            match = _BATCH_RANGE.search(text)
+            if match:
+                low, high = int(match.group(1)), int(match.group(2))
+                refs.append(evidence_id)
+                break
+    if low is None or high is None:
+        return _decision(
+            "ambiguous", "applicable", "batch_range_unknown",
+            "证明文件没有给出可判读的批次号区间，无法判断包装批次号是否在区间内。", refs,
+        )
+    if low > high:
+        return _decision(
+            "reject", "applicable", "batch_range_invalid",
+            "证明给出的批次区间下限 {} 大于上限 {}。".format(low, high), refs,
+        )
+    if not low <= batch <= high:
+        return _decision(
+            "reject", "applicable", "batch_out_of_range",
+            "包装批次号 {} 不在证明给出的闭区间 [{}, {}] 内。".format(batch, low, high), refs,
+        )
+    return _decision(
+        "pass", "applicable", "batch_in_range",
+        "包装批次号 {} 落在证明给出的闭区间 [{}, {}] 内。".format(batch, low, high), refs,
+    )
+
+
+def _spec_key(value):
+    text = normalize_text(value).lower().replace(" ", "")
+    if not text:
+        return ""
+    match = re.match(r"^(\d+(?:\.\d+)?)([a-z\u4e00-\u9fff]+)$", text)
+    if match is None:
+        return text
+    unit = _SPEC_UNITS.get(match.group(2), match.group(2))
+    return match.group(1) + unit
+
+
+def _certificate_spec_pairs(context, evidence_index):
+    pairs = {}
+    refs = []
+    for text, evidence_id, _material_id in _side_segments(
+            evidence_index, _certificate_materials(context)):
+        match = _SPEC_PAIR.match(text.strip())
+        if match is None:
+            continue
+        pairs[normalize_text(match.group("model"))] = match.group("spec")
+        refs.append(evidence_id)
+    return pairs, refs
+
+
+def _judge_r052(context, view, evidence_index, artifact):
+    """R052：申报型号对应的证明规格须等于包装规格，不得借用同文件另一型号的规格。"""
+    declared_model = normalize_text(_metadata(context, "declared_model", "declaredModel"))
+    if not declared_model:
+        return _decision(
+            "ambiguous", "applicable", "declared_model_unknown",
+            "任务没有给出申报型号，无法定位对应的证明规格。", [],
+        )
+    package_spec = _package_field(
+        context, view, evidence_index, ("spec", "package_spec", "net_content"), _SPEC_LABELS,
+    )
+    if package_spec["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "package_spec_unknown",
+            "没有读到包装规格，无法与证明文件对照。", package_spec["refs"],
+        )
+    pairs, refs = _certificate_spec_pairs(context, evidence_index)
+    refs = package_spec["refs"] + refs
+    if not pairs:
+        return _decision(
+            "ambiguous", "applicable", "certificate_spec_table_unknown",
+            "证明文件没有给出可判读的“型号—规格”对应表，无法核对申报型号的规格。", refs,
+        )
+    wanted = model_key(declared_model)
+    declared_spec = next(
+        (spec for model, spec in pairs.items() if model_key(model) == wanted), None,
+    )
+    if declared_spec is None:
+        return _decision(
+            "ambiguous", "applicable", "declared_spec_unknown",
+            "证明文件的规格表里没有申报型号“{}”，无法确认其规格。".format(declared_model), refs,
+        )
+    package_key, declared_key = _spec_key(package_spec["value"]), _spec_key(declared_spec)
+    if package_key == declared_key:
+        return _decision(
+            "pass", "applicable", "package_spec_matches",
+            "包装规格“{}”与证明文件中申报型号的规格一致。".format(package_spec["value"]), refs,
+        )
+    borrowed = [
+        model for model, spec in pairs.items()
+        if model_key(model) != wanted and _spec_key(spec) == package_key
+    ]
+    if borrowed:
+        return _decision(
+            "reject", "applicable", "spec_borrowed_from_other_model",
+            "包装规格“{}”对应的是证明文件中型号 {} 的规格，不是申报型号 {} 的规格。".format(
+                package_spec["value"], "、".join(sorted(borrowed)), declared_model
+            ),
+            refs,
+        )
+    return _decision(
+        "reject", "applicable", "package_spec_mismatch",
+        "包装规格“{}”与证明文件申报型号规格“{}”不一致。".format(
+            package_spec["value"], declared_spec
+        ),
+        refs,
+    )
+
+
+def _judge_r053(context, view, evidence_index, artifact):
+    """R053：包装实拍图的主型号与材料编号须同时匹配证明附图可见字段。"""
+    package_model = _package_field(
+        context, view, evidence_index,
+        ("model", "main_model"), ("型号", "主型号", "产品型号"),
+    )
+    package_number = _package_field(
+        context, view, evidence_index,
+        ("material_number",), ("材料编号", "材料号", "编号"),
+    )
+    appendix_model = _material_field_all(
+        context, view, evidence_index, _certificate_materials(context),
+        ("appendix_model", "reference_model"), _APPENDIX_MODEL_LABELS,
+    )
+    appendix_number = _material_field_all(
+        context, view, evidence_index, _certificate_materials(context),
+        ("appendix_material_number", "reference_material_number"), _APPENDIX_NUMBER_LABELS,
+    )
+    refs = package_model["refs"] + package_number["refs"] + appendix_model["refs"] + appendix_number["refs"]
+
+    if package_model["status"] != FACT_OBSERVED or package_number["status"] != FACT_OBSERVED:
+        return _decision(
+            "ambiguous", "applicable", "package_anchor_unknown",
+            "包装实拍图上没有同时读到主型号与材料编号，无法与证明附图对照。", refs,
+        )
+    if appendix_model["status"] != FACT_OBSERVED or appendix_number["status"] != FACT_OBSERVED:
+        if (appendix_model["status"] == FACT_UNREADABLE
+                or appendix_number["status"] == FACT_UNREADABLE):
+            code = "appendix_anchor_unreadable"
+            reason = "证明附图的型号或材料编号不可读，无法完成文字锚点比对。"
+        else:
+            code = "appendix_anchor_missing"
+            reason = "证明附图没有可判读的型号与材料编号字段，只有图案或版式不构成锚点。"
+        return _decision("ambiguous", "applicable", code, reason, refs)
+
+    model_ok = model_key(appendix_model["value"]) == model_key(package_model["value"])
+    number_ok = normalize_text(appendix_number["value"]) == normalize_text(package_number["value"])
+    if model_ok and number_ok:
+        return _decision(
+            "pass", "applicable", "appendix_anchor_matches",
+            "包装主型号“{}”与材料编号“{}”均与证明附图可见字段一致。".format(
+                package_model["value"], package_number["value"]
+            ),
+            refs,
+        )
+    problems = []
+    if not model_ok:
+        problems.append("型号（包装 {} / 附图 {}）".format(
+            package_model["value"], appendix_model["value"]))
+    if not number_ok:
+        problems.append("材料编号（包装 {} / 附图 {}）".format(
+            package_number["value"], appendix_number["value"]))
+    return _decision(
+        "reject", "applicable", "appendix_anchor_mismatch",
+        "包装与证明附图的文字锚点不一致：{}。".format("、".join(problems)), refs,
+    )
+
+
+def _judge_r054(context, view, evidence_index, artifact):
+    """R054：同号且均未作废的两份证明，联系方不同则 ambiguous，不自行选最新。"""
+    materials = _certificate_materials(context)
+    if len(materials) < 2:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "只提交了一份证明文件，本条“同号两份证明”的前提不成立，规则不施加约束。", [],
+        )
+    numbers = {}
+    parties = {}
+    voided = set()
+    refs = []
+    for item in materials:
+        material_id = item["material_id"]
+        number = _material_field(
+            view, evidence_index, material_id,
+            ("certificate_no", "material_number"), _CERTIFICATE_NUMBER_LABELS,
+        )
+        party = _material_field(view, evidence_index, material_id, ("contact_party",), _CONTACT_LABELS)
+        refs.extend(number["refs"] + party["refs"])
+        if number["status"] == FACT_OBSERVED:
+            numbers[material_id] = number["value"]
+        if party["status"] == FACT_OBSERVED:
+            parties[material_id] = party["value"]
+        for fact in view["facts"].get("void_mark") or []:
+            if fact.get("status") != FACT_OBSERVED:
+                continue
+            owners = _fact_material_ids(fact, evidence_index)
+            if owners and material_id not in owners:
+                continue
+            if as_bool(fact.get("value")) is True:
+                voided.add(material_id)
+    valid = [material_id for material_id in numbers if material_id not in voided]
+    groups = {}
+    for material_id in valid:
+        groups.setdefault(normalize_text(numbers[material_id]), []).append(material_id)
+    same_number = {number: ids for number, ids in groups.items() if len(ids) > 1}
+    if not same_number:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "没有两份材料编号相同的有效证明文件，本条前提不成立，规则不施加约束。", refs,
+        )
+    for number, ids in sorted(same_number.items()):
+        known = [parties[material_id] for material_id in ids if material_id in parties]
+        if len({normalize_text(party) for party in known}) > 1:
+            return _decision(
+                "ambiguous", "applicable", "contact_party_conflict",
+                "材料编号“{}”的两份证明联系方分别为 {}，无法确定以哪一份为准，"
+                "也不应自行选择最新上传的文件。".format(number, "、".join(known)), refs,
+            )
+        if len(known) != len(ids):
+            return _decision(
+                "ambiguous", "applicable", "contact_party_unknown",
+                "材料编号“{}”的两份证明中联系方读取不全，无法确认是否冲突。".format(number),
+                refs,
+            )
+    return _decision(
+        "pass", "applicable", "contact_party_consistent",
+        "同号证明文件的联系方一致，未出现主体冲突。", refs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# F06 警示与说明内容（R031–R036）
+#
+# B 目前没有为这些句子发类型化 key，整族都从包装/说明材料的 OCR 行文本恢复。
+# 文本有两种视图：compacted（去掉全部空白，汉字词组允许字符间换行）与
+# spaced（空白压成一个空格，供“Keep dry”这种必须保留空格的英文精确匹配）。
+# ---------------------------------------------------------------------------
+
+_F06_ROLES = ("package_photos", "instruction_photos")
+_F06_COMPACT = re.compile(r"\s+")
+_F06_SPACED = re.compile(r"\s+")
+_PRACTICE_NOTICE = "仅供练习使用"
+_INDOOR_ONLY = "仅供室内使用"
+_OUTDOOR_LONG = "适合室外长期放置"
+_STEP_NAMES = ("连接底座", "固定主体", "检查连接")
+_STEP_RE = re.compile(r"(\d+)\s*(连接底座|固定主体|检查连接)")
+_DETACH_GOOD = ("使用时不可拆卸", "收纳时可拆卸")
+_DETACH_BAD = ("使用时可拆卸", "收纳时不可拆卸")
+_KEEP_DRY_CN = "保持干燥"
+_KEEP_DRY_EN = "Keep dry"
+_UPRIGHT_NOTICE = "请勿倒置"
+
+
+def _f06_text(evidence_index, roles, context):
+    """Read the warning-text surface of one unit.
+
+    Returns ``(compacted, spaced, unreadable, refs)``: compacted drops all
+    whitespace (so Chinese phrases may wrap lines), spaced collapses runs of
+    whitespace to a single space (so ``Keep dry`` keeps its inner space).
+    Lines containing a mask marker are not added to either text but set the
+    ``unreadable`` flag.
+    """
+    material_ids = _materials_with_role(context, roles)
+    refs = _material_refs(evidence_index, material_ids)
+    compacted_parts = []
+    spaced_parts = []
+    unreadable = False
+    for ref in refs:
+        item = evidence_index.get(ref)
+        text = item.get("evidence_text") if isinstance(item, dict) else None
+        if not isinstance(text, str):
+            continue
+        for segment in _split_field_segments(text.strip()):
+            if not segment or _is_unreadable(segment):
+                unreadable = True
+                continue
+            segment = normalize_text(segment)
+            compacted_parts.append(_F06_COMPACT.sub("", segment))
+            spaced_parts.append(_F06_SPACED.sub(" ", segment).strip())
+    return "".join(compacted_parts), " ".join(spaced_parts), unreadable, refs
+
+
+def _judge_r031(context, view, evidence_index, artifact):
+    """R031：包装须完整出现“仅供练习使用”六个汉字，缺字/同音/只写“练习用”不符合。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    if _PRACTICE_NOTICE in compacted:
+        return _decision(
+            "pass", "applicable", "practice_notice_complete",
+            "包装完整出现“仅供练习使用”六个汉字。", refs,
+        )
+    incomplete = (
+        "练习用" in compacted
+        or "仅供练习" in compacted
+        or "练习使" in compacted
+        or ("练习" in compacted and "使用" in compacted)
+        or ("仅供" in compacted and "使用" in compacted)
+    )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "practice_notice_unreadable",
+            "包装警示文字存在不可读部分，无法确认“仅供练习使用”是否完整出现。", refs,
+        )
+    if incomplete:
+        return _decision(
+            "reject", "applicable", "practice_notice_incomplete",
+            "包装出现“练习用”等字样但没有完整给出“仅供练习使用”六个汉字，"
+            "缺字、同音替换或缩写都不符合。", refs,
+        )
+    return _decision(
+        "reject", "applicable", "practice_notice_missing",
+        "包装没有出现“仅供练习使用”六个汉字。", refs,
+    )
+
+
+def _judge_r032(context, view, evidence_index, artifact):
+    """R032：同一包装不得同时出现“仅供室内使用”与“适合室外长期放置”。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    indoor = _INDOOR_ONLY in compacted
+    outdoor = _OUTDOOR_LONG in compacted
+    if indoor and outdoor:
+        return _decision(
+            "reject", "applicable", "usage_statement_conflict",
+            "同一包装同时明确出现“仅供室内使用”与“适合室外长期放置”，"
+            "两句均明确可见即判为不符合，不以字号大小决定优先级。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "usage_statement_unreadable",
+            "包装警示文字存在不可读部分，无法确认限制性文案是否互相矛盾。", refs,
+        )
+    return _decision(
+        "pass", "applicable", "usage_statements_consistent",
+        "包装的限制性文案没有同时出现互相矛盾的两句。", refs,
+    )
+
+
+def _judge_r033(context, view, evidence_index, artifact):
+    """R033：组装说明须按顺序标明 1 连接底座、2 固定主体、3 检查连接。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    matches = [(m.group(1), m.group(2)) for m in _STEP_RE.finditer(compacted)]
+    names = [name for _number, name in matches]
+    missing = [name for name in _STEP_NAMES if name not in names]
+    if missing and unreadable:
+        return _decision(
+            "ambiguous", "applicable", "steps_unreadable",
+            "组装说明存在不可读部分，无法确认缺少的步骤 {} 是否被遮挡。".format(
+                "、".join(missing)
+            ),
+            refs,
+        )
+    if missing:
+        return _decision(
+            "reject", "applicable", "step_missing",
+            "组装说明缺少步骤：{}。".format("、".join(missing)), refs,
+        )
+    numbers = [number for number, _name in matches]
+    if len(set(numbers)) != len(numbers):
+        return _decision(
+            "reject", "applicable", "step_number_duplicated",
+            "组装步骤出现重复编号，不符合“1 连接底座、2 固定主体、3 检查连接”的标明要求。",
+            refs,
+        )
+    if any(number not in ("1", "2", "3") for number in numbers):
+        return _decision(
+            "reject", "applicable", "step_number_invalid",
+            "组装步骤编号不是 1/2/3，不符合按顺序标明的要求。", refs,
+        )
+    order = []
+    for _number, name in matches:
+        if name not in order:
+            order.append(name)
+    if order != list(_STEP_NAMES):
+        return _decision(
+            "reject", "applicable", "step_order_reversed",
+            "组装步骤次序颠倒：实际顺序为 {}。".format("、".join(order)), refs,
+        )
+    return _decision(
+        "pass", "applicable", "steps_in_order",
+        "组装说明按顺序标明“1 连接底座”“2 固定主体”“3 检查连接”。", refs,
+    )
+
+
+def _judge_r034(context, view, evidence_index, artifact):
+    """R034：申报可在收纳状态拆卸的商品，须同时给出两种拆卸说明，不得互换。"""
+    flag = _metadata(context, "declared_detachable", "detachable_in_storage",
+                     "can_detach_in_storage")
+    if flag is None:
+        return _decision(
+            "ambiguous", "applicable", "detachable_declaration_unknown",
+            "申报没有给出“是否可在收纳状态拆卸”的字段，无法确认本条是否适用。", [],
+        )
+    if isinstance(flag, bool):
+        detachable = flag
+    else:
+        detachable = as_bool(flag)
+    if detachable is not True:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "申报明确不可在收纳状态拆卸，本条不适用，规则不施加约束。", [],
+        )
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    good1 = _DETACH_GOOD[0] in compacted
+    good2 = _DETACH_GOOD[1] in compacted
+    if good1 and good2:
+        return _decision(
+            "pass", "applicable", "detachable_notice_complete",
+            "说明同时给出“使用时不可拆卸”和“收纳时可拆卸”。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "detachable_notice_unreadable",
+            "说明存在不可读部分，无法确认两条拆卸条件是否完整给出。", refs,
+        )
+    if _DETACH_BAD[0] in compacted or _DETACH_BAD[1] in compacted:
+        return _decision(
+            "reject", "applicable", "detachable_notice_swapped",
+            "说明把两条拆卸条件互换（应为“使用时不可拆卸”和“收纳时可拆卸”）。", refs,
+        )
+    return _decision(
+        "reject", "applicable", "detachable_notice_missing",
+        "说明没有同时给出“使用时不可拆卸”和“收纳时可拆卸”。", refs,
+    )
+
+
+def _judge_r035(context, view, evidence_index, artifact):
+    """R035：关键句须与 language_mode 一致；英文按原文精确比较大小写。"""
+    mode = _metadata(context, "language_mode")
+    if not isinstance(mode, str) or not mode.strip():
+        return _decision(
+            "ambiguous", "applicable", "language_mode_unknown",
+            "任务没有给出 language_mode，无法确认需要哪种语言的关键句。", [],
+        )
+    mode = normalize_text(mode)
+    compacted, spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    cn = _KEEP_DRY_CN in compacted
+    en = _KEEP_DRY_EN in spaced
+    if mode == "中文":
+        if cn:
+            return _decision("pass", "applicable", "statement_present",
+                             "中文关键句“保持干燥”存在。", refs)
+        if unreadable:
+            return _decision("ambiguous", "applicable", "statement_unreadable",
+                             "关键句区域不可读，无法确认“保持干燥”是否存在。", refs)
+        return _decision("reject", "applicable", "statement_missing",
+                         "language_mode 为中文但没有出现“保持干燥”。", refs)
+    if mode == "英文":
+        if en:
+            return _decision("pass", "applicable", "statement_present",
+                             "英文关键句“Keep dry”存在且大小写与原文一致。", refs)
+        if unreadable:
+            return _decision("ambiguous", "applicable", "statement_unreadable",
+                             "关键句区域不可读，无法确认“Keep dry”是否存在。", refs)
+        return _decision(
+            "reject", "applicable", "statement_missing",
+            "language_mode 为英文但没有按原文大小写精确出现“Keep dry”，"
+            "中文或其他写法不能代替。", refs,
+        )
+    if mode == "双语":
+        if cn and en:
+            return _decision("pass", "applicable", "statement_present",
+                             "“保持干燥”与“Keep dry”两句都存在。", refs)
+        if unreadable:
+            return _decision("ambiguous", "applicable", "statement_unreadable",
+                             "关键句区域不可读，无法确认两个语言版本是否都存在。", refs)
+        return _decision("reject", "applicable", "statement_missing",
+                         "language_mode 为双语但“保持干燥”与“Keep dry”没有同时出现。", refs)
+    return _decision(
+        "ambiguous", "applicable", "language_mode_unknown",
+        "language_mode 取值“{}”不是中文/英文/双语之一，无法确认需要哪种语言的关键句。".format(mode),
+        [],
+    )
+
+
+def _judge_r036(context, view, evidence_index, artifact):
+    """R036：需要“请勿倒置”的包装不得只写“请倒置”或“倒置”。"""
+    compacted, _spaced, unreadable, refs = _f06_text(evidence_index, _F06_ROLES, context)
+    if _UPRIGHT_NOTICE in compacted:
+        return _decision(
+            "pass", "applicable", "negation_preserved",
+            "包装完整出现“请勿倒置”，否定词保留。", refs,
+        )
+    if "请倒置" in compacted or "倒置" in compacted:
+        return _decision(
+            "reject", "applicable", "negation_missing",
+            "包装只出现“请倒置”/“倒置”，明确缺少否定词“勿”。", refs,
+        )
+    if unreadable:
+        return _decision(
+            "ambiguous", "applicable", "negation_unreadable",
+            "警示文字存在不可读部分，无法确认否定词“勿”是否被遮挡。", refs,
+        )
+    return _decision(
+        "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+        "包装没有出现任何“倒置”提示，本条“需要请勿倒置”的前提不成立，规则不施加约束。",
+        refs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# F05 图形标志（R025–R030）
+#
+# 这些规则的判定对象是图上的几何标志，不是文字。B 的抽取只给行文本，所以本段
+# 直接用 ``team_a_graphics`` 读材料图片（pipeline 在 context 里注入
+# ``_material_root``）；A 自己测出来的标志以 ``evidence_items`` 形式带自己的
+# bbox 回传，官方协议允许 evidence 自带 bbox 与任意 fact 文案。
+# ---------------------------------------------------------------------------
+
+_F05_MIN_MARK_BOX = {"circle": 26, "triangle": 36, "square": 22, "star": 16, "dot": 7}
+
+
+def _f05_root(context):
+    root = context.get("_material_root")
+    return root if isinstance(root, str) and root else None
+
+
+def _f05_images(context):
+    """分析本单元包装侧材料，返回 ``[{material_id, page_index, analysis}]``。"""
+    root = _f05_root(context)
+    if root is None or team_a_graphics is None:
+        return []
+    images = []
+    for material in context.get("materials") or []:
+        if not isinstance(material, dict) or material.get("role") not in _PACKAGE_ROLES:
+            continue
+        relative = material.get("relative_path")
+        if not isinstance(relative, str) or not relative:
+            continue
+        result = team_a_graphics.analyze(os.path.join(root, relative))
+        if result is None:
+            continue
+        images.append({
+            "material_id": material.get("material_id"),
+            "page_index": material.get("page_index"),
+            "analysis": result,
+        })
+    return images
+
+
+def _f05_region(image):
+    """承载标志的标签区：除整页外框之外最大的方形框。"""
+    analysis = image["analysis"]
+    width = analysis["width"]
+    squares = [
+        mark
+        for mark in team_a_graphics.marks_of(analysis, "square_ring")
+        if min(mark["box"]) >= 40
+    ]
+    squares.sort(key=lambda mark: mark["box"][0] * mark["box"][1], reverse=True)
+    for square in squares:
+        if square["box"][0] < width * 0.95:
+            return square
+    return squares[0] if squares else None
+
+
+def _f05_marks(image, kind, min_box=0, region=None):
+    marks = team_a_graphics.marks_of(image["analysis"], kind, min_box)
+    if region is None:
+        return marks
+    rx0, ry0, rx1, ry1 = region["pixels"]
+    inside = []
+    for mark in marks:
+        # A mark must sit *inside* the label region, not merely have its centre
+        # there: the page border is a big square ring whose centre happens to
+        # fall inside every label frame. Compare pixel boxes.
+        mx0, my0, mx1, my1 = mark["pixels"]
+        if mx0 < rx0 or my0 < ry0 or mx1 > rx1 or my1 > ry1:
+            continue
+        inside.append(mark)
+    return inside
+
+
+def _f05_item(image, fact, mark=None):
+    item = {"material_id": image["material_id"], "page_index": image["page_index"], "fact": fact}
+    if mark is not None:
+        item["bbox"] = mark["bbox"]
+    return item
+
+
+def _f05_box_text(mark):
+    x0, y0, x1, y1 = mark["bbox"]
+    return "bbox=[%.3f,%.3f,%.3f,%.3f]" % (x0, y0, x1, y1)
+
+
+def _f05_hole_marks(image, ring):
+    """Ring 内部包围区里的其它符号（R025/R026 用它判“圆内有字/点”。"""
+    found = []
+    for mark in image["analysis"]["marks"]:
+        if mark is ring:
+            continue
+        x, y = team_a_graphics.center(mark)
+        if team_a_graphics.hole_contains(ring, x, y):
+            found.append(mark)
+    return found
+
+
+def _f05_largest(marks):
+    if not marks:
+        return None
+    return max(marks, key=lambda mark: mark["box"][0] * mark["box"][1])
+
+
+def _f05_declared_mark(context):
+    value = _metadata(context, "declared_mark_type", "mark_type")
+    return normalize_text(str(value)) if value is not None else ""
+
+
+def _judge_r025(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验圆标。", [],
+        )
+    circles, solids, vague = [], [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        circles.extend(_f05_marks(image, "circle_ring", _F05_MIN_MARK_BOX["circle"], region))
+        solids.extend(_f05_marks(image, "solid", 18, region))
+        vague.extend(_f05_marks(image, "ring", _F05_MIN_MARK_BOX["circle"], region))
+    if circles:
+        circle = _f05_largest(circles)
+        image = next(item for item in images if circle in item["analysis"]["marks"])
+        inner = _f05_hole_marks(image, circle)
+        if inner:
+            return _decision(
+                "reject", "applicable", "hollow_circle_contains_text",
+                "圆标内部还有其它可见内容，不符合“闭合空心圆、圆内不得有文字”。",
+                [], evidence_items=[_f05_item(image, "圆标：圆内有内容 " + _f05_box_text(circle), circle)],
+            )
+        return _decision(
+            "pass", "applicable", "hollow_circle_complete",
+            "包装展示了闭合空心圆，圆内没有文字。",
+            [], evidence_items=[_f05_item(image, "圆标：闭合空心圆 " + _f05_box_text(circle), circle)],
+        )
+    if solids:
+        solid = _f05_largest(solids)
+        image = next(item for item in images if solid in item["analysis"]["marks"])
+        return _decision(
+            "reject", "applicable", "solid_circle",
+            "包装上的圆标是实心圆，不是闭合空心圆。",
+            [], evidence_items=[_f05_item(image, "圆标：实心圆 " + _f05_box_text(solid), solid)],
+        )
+    if vague:
+        mark = _f05_largest(vague)
+        return _decision(
+            "ambiguous", "applicable", "circle_shape_uncertain",
+            "检测到近似圆形轮廓，但无法确认是否闭合空心圆。",
+            [], evidence_items=[_f05_item(images[0], "圆标：轮廓不确定 " + _f05_box_text(mark), mark)],
+        )
+    return _decision(
+        "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+        "包装上没有出现圆标，本条“申报使用圆标”的前提不成立，规则不施加约束。", [],
+    )
+
+
+def _judge_r026(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验三角点标。", [],
+        )
+    triangles, dots = [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        triangles.extend(_f05_marks(image, "triangle_ring", _F05_MIN_MARK_BOX["triangle"], region))
+        dots.extend(_f05_marks(image, "solid", _F05_MIN_MARK_BOX["dot"], region))
+    if not triangles:
+        if dots:
+            return _decision(
+                "ambiguous", "applicable", "triangle_uncertain",
+                "检测到点状符号但没有闭合三角形边框，无法确认三角点标结构。", [],
+            )
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "包装上没有出现三角点标，规则不施加约束。", [],
+        )
+    triangle = _f05_largest(triangles)
+    image = next(item for item in images if triangle in item["analysis"]["marks"])
+    inner = [mark for mark in _f05_hole_marks(image, triangle) if mark["kind"] == "solid"]
+    if len(inner) == 1:
+        return _decision(
+            "pass", "applicable", "triangle_dot_complete",
+            "三角点标由闭合三角形边框和框内一个实心点组成。",
+            [], evidence_items=[_f05_item(image, "三角点标：闭合三角+框内 1 点 " + _f05_box_text(triangle), triangle)],
+        )
+    if len(inner) > 1:
+        return _decision(
+            "reject", "applicable", "multiple_dots",
+            "三角点标框内有 %d 个点，规则要求框内恰好一个实心点。" % len(inner),
+            [], evidence_items=[_f05_item(image, "三角点标：框内 %d 点" % len(inner), triangle)],
+        )
+    outside = [mark for mark in dots if mark not in inner]
+    if outside:
+        dot = _f05_largest(outside)
+        return _decision(
+            "reject", "applicable", "dot_outside_triangle",
+            "实心点不在三角形边框内。",
+            [], evidence_items=[_f05_item(image, "三角点标：点在框外 " + _f05_box_text(dot), dot)],
+        )
+    return _decision(
+        "reject", "applicable", "dot_missing",
+        "三角形边框内没有实心点，三角点标结构不完整。",
+        [], evidence_items=[_f05_item(image, "三角点标：框内无点 " + _f05_box_text(triangle), triangle)],
+    )
+
+
+def _judge_r027(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验成对图标次序。", [],
+        )
+    circles, squares = [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        circles.extend(_f05_marks(image, "circle_ring", _F05_MIN_MARK_BOX["circle"], region))
+        squares.extend(
+            mark
+            for mark in _f05_marks(image, "square_ring", _F05_MIN_MARK_BOX["square"], region)
+            if mark is not region
+        )
+    if not circles and not squares:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "包装上没有出现圆标或方标，规则不施加约束。", [],
+        )
+    if not circles or not squares:
+        present = "圆标" if circles else "方标"
+        return _decision(
+            "reject", "applicable", "paired_marks_missing",
+            "包装正视图只有%s，规则要求圆标与方标同时出现。" % present, [],
+        )
+    circle = _f05_largest(circles)
+    square = _f05_largest(squares)
+    image = next(item for item in images if circle in item["analysis"]["marks"])
+    circle_x, circle_y = team_a_graphics.center(circle)
+    square_x, square_y = team_a_graphics.center(square)
+    items = [
+        _f05_item(image, "圆标 " + _f05_box_text(circle), circle),
+        _f05_item(image, "方标 " + _f05_box_text(square), square),
+    ]
+    if circle_x < square_x:
+        return _decision(
+            "pass", "applicable", "circle_left_of_square",
+            "圆标与方标同时出现，圆标中心位于方标中心左侧。", [], evidence_items=items,
+        )
+    return _decision(
+        "reject", "applicable", "circle_not_left_of_square",
+        "圆标中心没有位于方标中心左侧（上下排列或左右次序相反）。", [], evidence_items=items,
+    )
+
+
+def _judge_r028(context, view, evidence_index, artifact):
+    declared = _metadata(context, "declared_color_version", "declared_color_name", "color_version")
+    expected = None
+    if declared is not None:
+        text = normalize_text(str(declared)).lower()
+        if "蓝" in text or "blue" in text:
+            expected = "blue"
+        elif "黄" in text or "yellow" in text:
+            expected = "yellow"
+    if expected is None:
+        return _decision(
+            "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+            "任务没有声明蓝版或黄版，规则不施加约束。", [],
+        )
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验颜色编码。", [],
+        )
+    if str(_metadata(context, "image_color_mode") or "").lower() == "grayscale":
+        return _decision(
+            "ambiguous", "applicable", "color_undetermined",
+            "任务标注为黑白照片，无法判断圆点颜色。", [],
+        )
+    dots, colors = [], []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        for mark in _f05_marks(image, "solid", 8, region):
+            color = team_a_graphics.color_name(team_a_graphics.mean_color(image["analysis"], mark))
+            if color in ("blue", "yellow", "other"):
+                dots.append((image, mark, color))
+                colors.append(color)
+    if not dots:
+        return _decision(
+            "reject", "applicable", "color_dot_missing",
+            "标识区没有找到彩色圆点，无法满足“%s须包含%s色圆点”。"
+            % ("蓝版" if expected == "blue" else "黄版", "蓝" if expected == "blue" else "黄"),
+            [],
+        )
+    matches = [entry for entry in dots if entry[2] == expected]
+    if matches:
+        image, mark, _ = matches[0]
+        return _decision(
+            "pass", "applicable", "color_dot_matches",
+            "标识区包含与声明版本一致的%s色圆点。" % ("蓝" if expected == "blue" else "黄"),
+            [], evidence_items=[_f05_item(image, "颜色编码：%s 色圆点" % expected, mark)],
+        )
+    if all(color == "gray" for color in colors) or not colors:
+        return _decision(
+            "ambiguous", "applicable", "color_undetermined",
+            "圆点在图片中是灰阶，无法判断实际颜色。", [],
+        )
+    image, mark, color = dots[0]
+    return _decision(
+        "reject", "applicable", "color_dot_mismatch",
+        "圆点颜色为%s，与声明的%s版不一致。" % (color, "蓝" if expected == "blue" else "黄"),
+        [], evidence_items=[_f05_item(image, "颜色编码：%s 色圆点" % color, mark)],
+    )
+
+
+def _judge_r029(context, view, evidence_index, artifact):
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法核验图标数量。", [],
+        )
+    stars = []
+    for image in images:
+        region = _f05_region(image)
+        if region is None:
+            continue
+        stars.extend(
+            mark
+            for mark in _f05_marks(image, "star", _F05_MIN_MARK_BOX["star"], region)
+            if mark["area"] >= 120
+        )
+    if len(stars) == 3:
+        image = next(item for item in images if stars[0] in item["analysis"]["marks"])
+        return _decision(
+            "pass", "applicable", "three_stars",
+            "包装正面恰好出现三个实心星形标志。",
+            [], evidence_items=[_f05_item(image, "图标数量：3 个实心星形", stars[0])],
+        )
+    if stars:
+        return _decision(
+            "reject", "applicable", "star_count_mismatch",
+            "包装正面检测到 %d 个实心星形标志，规则要求恰好三个。" % len(stars), [],
+        )
+    return _decision(
+        "pass", "not_applicable", REASON_RULE_NOT_APPLICABLE,
+        "包装上没有出现星形标志，规则不施加约束。", [],
+    )
+
+
+def _judge_r030(context, view, evidence_index, artifact):
+    views = _metadata(context, "is_standard_front_view")
+    images = _f05_images(context)
+    if not images:
+        return _decision(
+            "ambiguous", "applicable", "graphics_evidence_unavailable",
+            "没有读到可分析的包装图片，无法测量标志相对高度。", [],
+        )
+    marker = None
+    image = None
+    for candidate in images:
+        region = _f05_region(candidate)
+        if region is None:
+            continue
+        pool = (
+            _f05_marks(candidate, "triangle_ring", 30, region)
+            + _f05_marks(candidate, "circle_ring", 26, region)
+            + [mark for mark in _f05_marks(candidate, "star", 16, region) if mark["area"] >= 120]
+        )
+        if pool:
+            marker = _f05_largest(pool)
+            image = candidate
+            break
+    if marker is None:
+        return _decision(
+            "ambiguous", "applicable", "marker_measurement_unavailable",
+            "没有找到可用作“练习标志”的图形，无法测量相对高度。", [],
+        )
+    if views is False:
+        return _decision(
+            "ambiguous", "applicable", "non_standard_view",
+            "任务标注该图不是标准正视图，无法判定比例。", [],
+        )
+    text_height = None
+    for evidence in (view or {}).get("evidence_for_height") or []:
+        text_height = evidence
+        break
+    if text_height is None:
+        text_height = _f05_text_height(view, evidence_index, image["material_id"])
+    if not text_height:
+        return _decision(
+            "ambiguous", "applicable", "text_height_unknown",
+            "缺少同组型号文字的可用高度，无法计算 1.5 倍比例。", [],
+        )
+    marker_height = marker["bbox"][3] - marker["bbox"][1]
+    ratio = marker_height / text_height if text_height else 0.0
+    item = _f05_item(image, "标志高度 %.3f / 文字高度 %.3f" % (marker_height, text_height), marker)
+    if ratio >= 1.5 - 1e-6:
+        return _decision(
+            "pass", "applicable", "mark_height_ok",
+            "标志高度为文字字符高度的 %.2f 倍，不小于 1.5 倍。" % ratio, [],
+            evidence_items=[item],
+        )
+    return _decision(
+        "reject", "applicable", "mark_too_small",
+        "标志高度只有文字字符高度的 %.2f 倍，小于 1.5 倍。" % ratio, [],
+        evidence_items=[item],
+    )
+
+
+def _f05_text_height(view, evidence_index, material_id):
+    """型号文字行的高度（归一化），来自 B 的 evidence bbox。"""
+    best = None
+    for evidence_id, evidence in (evidence_index or {}).items():
+        if not isinstance(evidence, dict):
+            continue
+        if evidence.get("material_id") != material_id:
+            continue
+        bbox = evidence.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        text = evidence.get("evidence_text") or ""
+        if "型号" not in text:
+            continue
+        try:
+            height = float(bbox[3]) - float(bbox[1])
+        except (TypeError, ValueError):
+            continue
+        if height > 0 and (best is None or height > best):
+            best = height
+    return best
+
+
 HANDLERS = {
+    "R001": _judge_r001,
+    "R002": _judge_r002,
+    "R003": _judge_r003,
+    "R004": _judge_r004,
+    "R005": _judge_r005,
+    "R006": _judge_r006,
+    "R007": _judge_r007,
+    "R008": _judge_r008,
+    "R009": _judge_r009,
+    "R010": _judge_r010,
+    "R011": _judge_r011,
+    "R012": _judge_r012,
     "R013": _judge_r013,
     "R014": _judge_r014,
     "R015": _judge_r015,
@@ -1727,23 +4666,83 @@ HANDLERS = {
     "R040": _judge_r040,
     "R041": _judge_r041,
     "R042": _judge_r042,
+    "R043": _judge_r043,
+    "R044": _judge_r044,
+    "R045": _judge_r045,
+    "R046": _judge_r046,
+    "R047": _judge_r047,
+    "R048": _judge_r048,
+    "R049": _judge_r049,
+    "R050": _judge_r050,
+    "R051": _judge_r051,
+    "R052": _judge_r052,
+    "R053": _judge_r053,
+    "R054": _judge_r054,
+    "R025": _judge_r025,
+    "R026": _judge_r026,
+    "R027": _judge_r027,
+    "R028": _judge_r028,
+    "R029": _judge_r029,
+    "R030": _judge_r030,
+    "R031": _judge_r031,
+    "R032": _judge_r032,
+    "R033": _judge_r033,
+    "R034": _judge_r034,
+    "R035": _judge_r035,
+    "R036": _judge_r036,
     "B001": _judge_b001,
 }
 
 # 版本隔离：handler 只对自己实现的版本负责；其余版本显式报错而不是静默套用阈值。
 VERSION_SUPPORT = {
     "B001": ("3.0", "3.1"),
+    "R001": ("3.0",),
+    "R002": ("3.0",),
+    "R003": ("3.0",),
+    "R004": ("3.0",),
+    "R005": ("3.0",),
+    "R006": ("3.0",),
+    "R007": ("3.0",),
+    "R008": ("3.0",),
+    "R009": ("3.0",),
+    "R010": ("3.0",),
+    "R011": ("3.0",),
+    "R012": ("3.0",),
     "R013": ("3.0",),
     "R015": ("3.0",),
     "R016": ("3.0",),
     "R017": ("3.0",),
     "R018": ("3.0",),
+    "R025": ("3.0",),
+    "R026": ("3.0",),
+    "R027": ("3.0",),
+    "R028": ("3.0",),
+    "R029": ("3.0",),
+    "R030": ("3.0",),
     "R037": ("3.0",),
     "R038": ("3.0",),
     "R039": ("3.0",),
     "R040": ("3.0",),
     "R041": ("3.0",),
     "R042": ("3.0",),
+    "R043": ("3.0",),
+    "R044": ("3.0",),
+    "R045": ("3.0",),
+    "R046": ("3.0",),
+    "R047": ("3.0",),
+    "R048": ("3.0",),
+    "R049": ("3.0",),
+    "R050": ("3.0",),
+    "R051": ("3.0",),
+    "R052": ("3.0",),
+    "R053": ("3.0",),
+    "R054": ("3.0",),
+    "R031": ("3.0",),
+    "R032": ("3.0",),
+    "R033": ("3.0",),
+    "R034": ("3.0",),
+    "R035": ("3.0",),
+    "R036": ("3.0",),
 }
 
 
@@ -1854,7 +4853,15 @@ def _has_dangling_refs(b_result, evidence_index):
     return False
 
 
-def _decision(verdict, applicability, reason_code, reason, evidence_refs, items=None):
+def _decision(
+    verdict,
+    applicability,
+    reason_code,
+    reason,
+    evidence_refs,
+    items=None,
+    evidence_items=None,
+):
     decision = {
         "verdict": verdict,
         "applicability": applicability,
@@ -1864,6 +4871,11 @@ def _decision(verdict, applicability, reason_code, reason, evidence_refs, items=
     }
     if items is not None:
         decision["items"] = list(items)
+    if evidence_items is not None:
+        # A-side evidence the judge measured itself (F05 graphics). The pipeline
+        # validates these and appends them to the official evidence list, so the
+        # bbox A used to reach the verdict stays auditable.
+        decision["evidence_items"] = list(evidence_items)
     return decision
 
 
@@ -1888,6 +4900,8 @@ def _ar_result(unit_id, rule_id, decision):
     if "items" in decision:
         # Per-item trace for B001: the pipeline ignores it, reviewers do not.
         result["rule_results"][0]["items"] = decision["items"]
+    if "evidence_items" in decision:
+        result["evidence_items"] = decision["evidence_items"]
     return result
 
 
