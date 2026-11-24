@@ -14,7 +14,8 @@ _DATABASE = "versions.sqlite3"
 def _connection(store, *, create=False):
     if create:
         store.mkdir(parents=True, exist_ok=True)
-    _inspect_path(store / _DATABASE, missing_ok=create)
+    _inspect_path(store, missing_ok=create)
+    _inspect_path(store / _DATABASE, missing_ok=create, base=store)
     if create:
         connection = sqlite3.connect(store / _DATABASE, timeout=30)
         connection.executescript("""
@@ -36,7 +37,7 @@ def _snapshot(store, sha256, protocol):
     if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
         raise ValueError("Expected an artifact root SHA-256")
     snapshot = store / "artifacts" / sha256
-    _inspect_path(snapshot)
+    _inspect_path(snapshot, base=store)
     if protocol.path_digest(snapshot) != sha256:
         raise ValueError("Stored artifact root SHA-256 mismatch")
     load_artifacts(snapshot, protocol)
@@ -67,7 +68,7 @@ def _register(store, artifacts, protocol):
     try:
         directory = store / "artifacts"
         directory.mkdir(exist_ok=True)
-        _inspect_path(directory)
+        _inspect_path(directory, base=store)
         destination = directory / sha256
         if not destination.exists():
             temporary = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=directory))

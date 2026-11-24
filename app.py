@@ -9,8 +9,9 @@ from collections import Counter
 from pathlib import Path
 
 from src.annotation import run_annotations
-from src.artifacts import build, load_artifacts
+from src.artifacts import _JSON_LIMIT, _read_bytes, _rule_key, build, load_artifacts, rule_config
 from src.batch import batch_build, batch_status
+from src.dependencies import analyze_config_impact
 from src.evaluation import DEFAULT_PLUGINS, evaluate_command
 from src.iteration import iterate
 from src.pipeline import AuditPipeline
@@ -146,8 +147,13 @@ def main():
     for name in ("inputs", "outputs", "references", "out"):
         evaluate.add_argument(f"--{name}", type=Path, required=True)
     evaluate.add_argument("--plugin-dir", type=Path, default=DEFAULT_PLUGINS)
+    evaluate.add_argument("--artifacts", type=Path, help="Optional built artifact root or version store to verify artifact_version binding")
     evaluate.add_argument("--baseline-outputs", type=Path, help="Earlier predictions for the same tasks")
     evaluate.add_argument("--repair-inputs", type=Path, help="Public repair tasks within the evaluation batch")
+    impact = commands.add_parser("impact", help="Analyze transitive shared-capability and rule-parameter rebuild scope")
+    for name in ("rules", "before-config", "after-config"):
+        impact.add_argument(f"--{name}", type=Path, required=True)
+    impact.add_argument("--out", type=Path, help="Optional JSON report path")
     iteration = commands.add_parser("iterate", help="Build a separate candidate bound to teacher feedback")
     for name in ("base", "feedback", "input", "out"):
         iteration.add_argument(f"--{name}", type=Path, required=True)
@@ -191,6 +197,32 @@ def main():
             return int(bool(report["import_errors"]) or bool(report["counts"].get("error")))
         if args.command == "batch-status":
             print(json.dumps(batch_status(args), ensure_ascii=False))
+            return 0
+        if args.command == "impact":
+            rule_pairs = []
+            seen_pairs = set()
+            for row in protocol.read_rows(args.rules, missing_ok=False):
+                pair = _rule_key(row)
+                if pair in seen_pairs:
+                    raise ValueError(f"Duplicate rule: {pair[0]}@{pair[1]}")
+                seen_pairs.add(pair)
+                rule_pairs.append(pair)
+            before_cfg = protocol.strict_loads(_read_bytes(args.before_config, limit=_JSON_LIMIT).decode("utf-8"))
+            after_cfg = protocol.strict_loads(_read_bytes(args.after_config, limit=_JSON_LIMIT).decode("utf-8"))
+            impact_report = analyze_config_impact(
+                sorted(rule_pairs),
+                before_cfg,
+                after_cfg,
+                effective_config_fn=rule_config,
+            )
+            encoded_impact = json.dumps(impact_report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            if args.out is not None:
+                if args.out.exists() or args.out.is_symlink():
+                    raise ValueError(f"Impact output already exists: {args.out}")
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                with args.out.open("x", encoding="utf-8", newline="\n") as handle:
+                    handle.write(encoded_impact)
+            print(encoded_impact, end="")
             return 0
         if args.command in ("infer", "annotate"):
             args.artifacts = resolve_artifacts(args.artifacts, protocol)

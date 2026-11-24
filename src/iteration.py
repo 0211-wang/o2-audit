@@ -3,7 +3,10 @@
 from copy import deepcopy
 import shutil
 
-from .artifacts import _check_config, _inspect_path, _json_bytes, _read_bytes, _artifact_version, load_artifacts
+from .artifacts import (
+    _artifact_version, _check_config, _inspect_path, _json_bytes, _read_bytes,
+    load_artifacts, write_artifact_companions,
+)
 from .pipeline import _import_adapter
 
 
@@ -129,12 +132,17 @@ def iterate(args, protocol):
         manifest_path = out / "artifact_manifest.json"
         manifest = protocol.strict_loads(manifest_path.read_text(encoding="utf-8"))
         changes = []
+        updated_policies = {
+            key: {"rule": item["rule"], "config": item["config"]}
+            for key, item in artifacts.items()
+        }
         for entry in manifest["entries"]:
             key = entry["rule_id"], entry["rule_version"]
             if key not in updates or updates[key]["config"] == artifacts[key]["config"]:
                 continue
             policy = {"rule": artifacts[key]["rule"], "config": updates[key]["config"]}
             (out / entry["path"]).write_bytes(_json_bytes(policy))
+            updated_policies[key] = policy
             previous = entry["sha256"]
             entry["sha256"] = protocol.path_digest(out / entry["path"])
             entry["artifact_version"] = _artifact_version(entry["sha256"])
@@ -143,6 +151,8 @@ def iterate(args, protocol):
                 "before_sha256": previous, "after_sha256": entry["sha256"],
                 "before_config": artifacts[key]["config"], "after_config": updates[key]["config"],
             })
+        if changes:
+            write_artifact_companions(out, manifest["entries"], updated_policies)
         manifest_path.write_bytes(_json_bytes(manifest))
         report = {
             "schema_version": "1.3.1", "action": "changed" if changes else "no_change",
