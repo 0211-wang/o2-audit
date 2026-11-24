@@ -362,6 +362,36 @@ def _norm(value, total):
     return round(value / float(total), 6) if total else 0.0
 
 
+def ink_fraction(path, x0, y0, x1, y1):
+    """归一化矩形内的墨迹覆盖率（0~1），用于识别斜纹格；失败返回 None。
+
+    坐标系与 ``analyze`` 一致（归一化 bbox），坐标缩放不变，因此在原始
+    分辨率上直接采样即可；斜纹格约 0.11、空白格约 0.015、黑点格约 0.01。
+    """
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        with Image.open(path) as im:
+            im = im.convert("RGB")
+            width, height = im.size
+            px0 = max(0, int(x0 * width))
+            py0 = max(0, int(y0 * height))
+            px1 = min(width, max(px0 + 1, int(x1 * width)))
+            py1 = min(height, max(py0 + 1, int(y1 * height)))
+            dark = 0
+            total = (px1 - px0) * (py1 - py0)
+            for y in range(py0, py1):
+                for x in range(px0, px1):
+                    red, green, blue = im.getpixel((x, y))
+                    if _is_ink(red, green, blue):
+                        dark += 1
+            return dark / float(total) if total else None
+    except Exception:
+        return None
+
+
 def describe(path):  # pragma: no cover - debugging helper
     result = analyze(path)
     if result is None:

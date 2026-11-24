@@ -8,7 +8,9 @@ fallback to "ambiguous".
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -196,6 +198,14 @@ class R050ComponentTests(unittest.TestCase):
         result = judge(self._context(), evidence=lines("a → EDU-753"))
         self.assertEqual(("reject", "component_missing"), verdict(result))
 
+    def test_arrow_empty_model_is_ambiguous(self):
+        result = judge(self._context(), evidence=lines("a → EDU-753", "b → "))
+        self.assertEqual(("ambiguous", "component_model_unreadable"), verdict(result))
+
+    def test_arrow_compact_format_without_spaces_passes(self):
+        result = judge(self._context(), evidence=lines("a →EDU-753", "b→EDU-268"))
+        self.assertEqual(("pass", "components_match"), verdict(result))
+
     def test_unreadable_model_is_ambiguous(self):
         result = judge(self._context(), evidence=lines("a → EDU-753", "b → {MASK}"))
         self.assertEqual(("ambiguous", "component_model_unreadable"), verdict(result))
@@ -270,6 +280,80 @@ class R050ComponentTests(unittest.TestCase):
         evidence.extend(lines("a → EDU-268", "b → EDU-100"))
         result = judge(self._context(), facts=facts, evidence=evidence)
         self.assertEqual(("pass", "components_match"), verdict(result))
+
+
+class R050GridVisionTests(unittest.TestCase):
+    """R050 矩阵黑点：视觉解码路径（PIL 合成矩阵图，无 typed 事实）。
+
+    图布局：720×540，竖网格线 x=125/308、y 143–473；2 行 2 列，
+    黑点 14×14 落在格心；斜纹格画对角斜线（覆盖率 ≥4%）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="r050-grid-")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def _draw(self, dots, hatched=()):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (720, 540), (248, 248, 248))
+        draw = ImageDraw.Draw(img)
+        ink = (20, 20, 20)
+        for x in (125, 308):
+            draw.line((x, 143, x, 473), fill=ink, width=2)
+        col_centers = [216.5, 399.5]
+        row_centers = [225.5, 390.5]
+        for row, col in dots:
+            cx, cy = col_centers[col], row_centers[row]
+            draw.rectangle((cx - 7, cy - 7, cx + 7, cy + 7), fill=ink)
+        for row, col in hatched:
+            x0 = 308 if col else 125
+            y0 = 308 if row else 143
+            for k in range(5):
+                draw.line((x0 + 4 + 18 * k, y0, x0 + 18 * k + 161, y0 + 165),
+                          fill=ink, width=2)
+        path = os.path.join(self._tmp, "matrix.png")
+        img.save(path)
+        return path
+
+    def _context(self):
+        metadata = {"declared_components": [
+            {"component_id": "a", "model": "EDU-753"},
+            {"component_id": "b", "model": "EDU-268"},
+        ]}
+        cert = material(CERT, "certificate_pages", 1)
+        cert["relative_path"] = "matrix.png"
+        context = make_context("R050", metadata=metadata, material_list=[cert])
+        context["_material_root"] = self._tmp
+        return context
+
+    def _evidence(self):
+        return lines("组件编号为行，型号为列。网格内每个黑点表示一条对应记录。",
+                     "EDU-753；EDU-268", "a；b")
+
+    def test_grid_all_dots_correct_passes(self):
+        self._draw([(0, 0), (1, 1)])
+        result = judge(self._context(), evidence=self._evidence())
+        self.assertEqual(("pass", "components_match"), verdict(result))
+
+    def test_grid_swapped_dots_are_rejected(self):
+        self._draw([(0, 1), (1, 0)])
+        result = judge(self._context(), evidence=self._evidence())
+        self.assertEqual(("reject", "component_model_mismatch"), verdict(result))
+
+    def test_grid_missing_cell_blank_is_rejected(self):
+        self._draw([(0, 0)])
+        result = judge(self._context(), evidence=self._evidence())
+        self.assertEqual(("reject", "component_missing"), verdict(result))
+
+    def test_grid_missing_cell_hatched_is_ambiguous(self):
+        self._draw([(0, 0)], hatched=[(1, 1)])
+        result = judge(self._context(), evidence=self._evidence())
+        self.assertEqual(("ambiguous", "component_model_unreadable"), verdict(result))
 
 
 class R051BatchRangeTests(unittest.TestCase):

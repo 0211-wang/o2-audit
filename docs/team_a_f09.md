@@ -16,10 +16,11 @@
 | R053 | 包装与附图锚点 | 包装主型号与材料编号须同时匹配证明附图的可见字段 | — |
 | R054 | 同号证明联系方冲突 | 同号且均未作废的两份证明联系方不同 → ambiguous，不自行选最新 | — |
 
-公开集里这一族只有 R050 有标注单元：4 个文字配对例（DEV-52 ~ DEV-55）与 4 个矩阵例
+公开集里这一族只有 R050 有标注单元，共 8 个：4 个文字箭头例（DEV-52 ~ DEV-55，
+`a → EDU-753` 形式，真值 pass / reject / reject / ambiguous）与 4 个矩阵黑点例
 （`V034-MATRIX-DEV-*`，真值 pass / reject / ambiguous / reject）。矩阵例的配对关系画成表格里的
-黑点，公开证据只保留行标签（`T1/T2/T3`）和列标签（`P***`），因此 A 侧无法恢复排列，
-按证据不足判 ambiguous——这是已知口径差异，写在 §8。
+黑点（行=组件、列=型号），公开证据只保留行/列标签文本，因此 A 侧在 typed 事实缺失时
+①先解析箭头行文本、②再用 `team_a_graphics` 解码网格黑点。真实链路 8/8 与 gold 一致。
 
 ## 2. 四个共用机制
 
@@ -95,12 +96,17 @@ F09 里只有 `material_number`/`certificate_no`/`batch_number`/`model`/`spec`/`
 
 ### R050 组件与型号配对
 
-判定消费两条路径：**① B 的 typed 事实 `component_model_pair`（每格一条：observed 值 `组件ID=型号`，斜纹格 unreadable + value=null）优先；② 没有该 key 时回退 `_component_pairs` 行文本解析。**
+判定消费**三级路径**，逐级回退：
+
+1. **B 的 typed 事实 `component_model_pair`**（每格一条：observed 值 `组件ID=型号`，斜纹格 unreadable + value=null）——优先。
+2. **箭头行文本 `a → EDU-753`**：`_r050_arrow_pairs` 在证书材料的整页证据文本（用「；」拼接、不切段）里找 `组件 → 型号`；型号为空或 `{MASK}` 记入不可读集合。
+3. **矩阵黑点视觉解码**（`_r050_grid_decode`，需要 `_material_root` 与图像）：文本含「网格/黑点」时，按竖网格线（宽 ≤2px、高 ≥100px 的细线 glyph）划分列、按 y 等分划分行，黑点 = area ≥100 的 solid 块，用最近格心解码出 `组件ID=型号`；申报配对没有黑点的格子用 `ink_fraction ≥ 0.04` 判斜纹（斜纹 → unreadable，空白 → 缺失）；标签顺序按证据文本出现顺序对应空间顺序（左→右、上→下）。
+4. 都拿不到配对 → ambiguous `component_pairing_unknown`。
 
 | 状态 | 结论 | reason_code |
 | --- | --- | --- |
 | 申报清单为空/不可读 | ambiguous | `declared_components_unknown` |
-| 证明里只有行列标签、没有配对 | ambiguous | `component_pairing_unknown` |
+| 证明里没有可消费的配对（三级路径都空） | ambiguous | `component_pairing_unknown` |
 | 已知错配：组件型号与申报不同（黑点配对不在申报清单） | reject | `component_model_mismatch` |
 | 多出申报清单没有的组件 | reject | `component_undeclared` |
 | 申报配对所在格确认空白（缺组件且无斜纹） | reject | `component_missing` |
@@ -110,6 +116,9 @@ F09 里只有 `material_number`/`certificate_no`/`batch_number`/`model`/`spec`/`
 判定顺序（与 B 口径一致）：先比对已读出的配对（发现不一致立即 reject），再处理多出/缺失；
 只有**没有已知错配**时，斜纹格（不可读）才降级为 ambiguous。
 型号用 `model_key` 归一（大小写、空格、连字符），组件 ID 用 `normalize_text`。
+
+公开集验证：R050 八个矩阵单元（2 组件 ×4 + 3 组件 ×4）经真实 build/infer 全部与 gold 一致
+（pass 2 / reject 4 / ambiguous 2，其中 2 组件单位走箭头文本路径、3 组件单位走黑点视觉解码）。
 
 ### R051 批次号落在闭区间
 
@@ -198,16 +207,17 @@ F09 里只有 `material_number`/`certificate_no`/`batch_number`/`model`/`spec`/`
 | 组件表配对（矩阵） | 有（`component_model_pair`） | 每格一条：observed 值 `组件ID=型号`（如 `T2=P438`）；斜纹格 unreadable + value=null；evidence 每格一条、location 标 `RrCc` |
 
 `component_model_pair` 是 B 2026-11-23 新增的 R050 输出格式：配对（黑点）已由 B 侧网格检测解析，
-A 直接消费；斜纹（不可读）格不传值。没有该 key 时 A 回退行文本解析（矩阵只有标签 → ambiguous）。
+A 直接消费；斜纹（不可读）格不传值。没有该 key 时 A 回退箭头行文本；矩阵图（行=组件、列=型号、
+黑点=配对）没有 typed 事实时，A 用 `team_a_graphics` 自己解码网格黑点（公开集八个矩阵单元实测 8/8 与 gold 一致）。
 
 ## 7. 测试
 
-`tests/test_team_a_f09.py` 共 46 例：
+`tests/test_team_a_f09.py` 共 52 例：
 
 | 组 | 例数 | 覆盖 |
 | --- | --- | --- |
 | R049 | 6 | 三方一致、两处不同、申报缺、两方一致、证明不可读 |
-| R050 | 15 | 文本：一致、配对交换、缺项、不可读、多出、矩阵只有标签、申报清单缺；typed：全对、交换、多出、缺组件无斜纹、缺组件+斜纹、全对+斜纹、冒号分隔符、typed 压过文本 |
+| R050 | 21 | 文本：一致、配对交换、缺项、不可读、多出、矩阵只有标签、申报清单缺；typed：全对、交换、多出、缺组件无斜纹、缺组件+斜纹、全对+斜纹、冒号分隔符、typed 压过文本；箭头：无空格、空型号、掩码型号；矩阵视觉：黑点全对、交换、缺格空白、缺格斜纹 |
 | R051 | 7 | 区间内、越界、非数字、无区间、下限>上限、前导零、不可读 |
 | R052 | 6 | 一致、不同、借用他型号、包装缺、表缺、申报型号不在表 |
 | R053 | 5 | 一致、编号不同、附图缺、包装锚点缺、附图不可读 |
@@ -219,8 +229,9 @@ A 直接消费；斜纹（不可读）格不传值。没有该 key 时 A 回退�
 
 ## 8. 已知边界
 
-1. **矩阵式组件表（行文本路径）**：公开证据只给行列标签，配对黑点不在 `visible_facts` 里。A 侧按证据
-   不足判 ambiguous，与 gold 的 pass / reject 不一致；B 发 `component_model_pair` 后，真实链路可补齐。
+1. **矩阵式组件表的视觉解码前提**：需要 `_material_root`（pipeline 对 R050 注入）与包装照片；
+   图像缺失时落回 `component_pairing_unknown`（ambiguous）。网格线太短（<100px）或黑点太小（<100px²）
+   时解码会失败，需要 B 的 `component_model_pair` 兜底。
 2. **组件表/规格表/附图/联系方暂无类型化键**：只能依赖行文本格式，OCR 换行或标签改写会让字段读不到，
    退化成 ambiguous 而不是错误 reject。
 3. **规格比较不做单位换算**：`0.5 L` 与 `500 mL` 会判不一致（规则原文要求“等于包装规格”，

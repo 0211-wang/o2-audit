@@ -45,7 +45,7 @@ R024 的“上半区”因此是 `(y0 + y1) / 2 <= 0.5`，中线上的标志判 
 R024 的比例只读任务标注的 `is_standard_front_view`。规则原文明确写了“不从照片估计”
 “非标准正视图不足以判定比例”，实现照此执行。
 
-### 2.2 “同一张标签”的三级取信
+### 2.2 “同一张标签”的四级取信
 
 R021 需要“两个字段在同一张有可辨认边界的标签中”。可用的信号依次是：
 
@@ -53,13 +53,17 @@ R021 需要“两个字段在同一张有可辨认边界的标签中”。可用
 | --- | --- | --- |
 | 1 | `facts` 里的 `same_label` 事实（B 对每个标签簇的判定） | `true` → pass；`false` → reject |
 | 2 | 对象层：两个字段的 `object_id` 是否指向同一个 `kind="label"` 对象 | 同一对象 → pass；不同对象 → reject |
-| 3 | 两者都没有 | ambiguous `same_label_unknown` |
+| 3 | 视觉边框核验（`_r021_label_borders`）：两字段的 bbox 是否落在同一个有边界的矩形内 | 共享矩形 → pass；各自独立矩形 → reject |
+| 4 | 都没有 | ambiguous `same_label_unknown` |
 
-`_same_label_signal(view)` 实现这三级；同一单元里既有 `same_label` 事实又有对象层时，
-事实优先（B 已经做完聚类判定，A 不重复猜）。
+`_same_label_signal(view)` 实现前两级（同一单元里事实与对象层并存时事实优先）；
+两字段齐全且前两级无信号时，`_r021_label_borders` 用 `team_a_graphics` 找页面里的标签矩形
+（排除整页外框）做视觉核验，需要 `_material_root` 与包装照片。公开集里 B 的 `same_label=true`
+与 gold「两个字段有独立边界」冲突的那一例，正是靠视觉边框改判 reject（`fields_on_separate_labels`）。
 
-公开集的 R021 证据没有对象层、也没有 `same_label` 事实，落到第 3 级——这是 §8.1 的
-已知差异，不是实现缺陷。
+模型字段缺失时：`same_label` 确认为 true（完整可读标签）→ reject `model_missing`；
+无法确认标签结构 → ambiguous `same_label_unknown`（规则原文要求两字段同标签，
+gold 对“缺失”的口径是无法确认，见 §8.1）。
 
 ### 2.3 字段框与切线的相交
 
@@ -91,7 +95,7 @@ R022 需要知道材料编号在“外包装”还是“附签”上。`_carrier
 | --- | --- | --- | --- | --- |
 | R019 | 没有包装正面材料 → `front_view_missing` | 型号只出现在背面/侧面 → `model_not_on_front` | `model_unreadable` / `model_unknown` / `face_unknown` | `model_on_front` |
 | R020 | — | 只在包装/附签/说明纸 → `serial_on_packaging` | `serial_number_unreadable` / `serial_number_unknown` / `serial_material_unknown` | `serial_on_product` |
-| R021 | 只有编号 → `model_missing`；只有型号 → `material_number_missing` | 两字段分属不同标签 → `fields_on_separate_labels` | `label_field_unreadable` / `label_fields_unknown` / `same_label_unknown` | `same_label_confirmed` |
+| R021 | 只有编号 → `model_missing`（标签结构确认完整时）或 `same_label_unknown`；只有型号 → `material_number_missing` | 两字段分属不同标签 → `fields_on_separate_labels` | `label_field_unreadable` / `label_fields_unknown` / `same_label_unknown` | `same_label_confirmed` |
 | R022 | 编号不可读/缺失 → ambiguous；尺寸缺失 → `package_size_unknown` | `≥ 80` 且载体是附签 → `tag_not_allowed` | `carrier_unknown` | `tag_allowed`（< 80）/ `outer_package_ok`（≥ 80 且外包装） |
 | R023 | 标签未同时承载两字段 → pass + `rule_not_applicable` | 任一字段框与切线相交 → `label_crosses_cut_line` | `field_unreadable` / `field_bbox_unknown` | `no_cut_line` / `label_clear_of_cut_line` |
 | R024 | 非练习盒 → pass + `rule_not_applicable` | 中心点在下半区 → `mark_in_lower_half` | `practice_scenario_unknown` / `front_view_missing` / `practice_mark_unknown` / `non_standard_view` | `mark_in_upper_half` |
@@ -102,9 +106,10 @@ R022 需要知道材料编号在“外包装”还是“附签”上。`_carrier
   规则原文明确按证据不足处理，所以是 `front_view_missing` 而不是 `model_unknown`。
 * R020 的“商品本体”只认 `product_photos`。序列号出现在包装、附签或说明纸上都判 reject，
   因为这三类材料都能与商品本体分离；材料角色不在已知集合里才 ambiguous。
-* R021 的缺字段按 reject 处理：规则要求“两个字段位于同一张标签”，完整标签上明确缺一个
-  字段是已确证的不满足，不是证据不足。这与《规则口径补充说明》“只有完整清晰检查范围内
-  确认不存在才算缺失”配套——缺字段的前提是另一字段已读出、且该材料被确认检查过。
+* R021 的缺字段：规则要求“两个字段位于同一张标签”。标签结构已确认完整（`same_label` true）
+  且明确缺一个字段 → 已确证的不满足，reject `model_missing`；无法确认标签结构时按证据不足
+  判 ambiguous `same_label_unknown`。与《规则口径补充说明》“只有完整清晰检查范围内确认
+  不存在才算缺失”配套——缺字段的前提是另一字段已读出、且该材料被确认检查过。
 * R022 的 `size < 80` 直接 pass，不再看载体：规则给的是“小于 80 可以用附签”的例外，
   外包装当然也满足。
 * R023 的“未同时承载两字段”判 not_applicable 而不是 pass：规则的前提不成立，结论仍是
@@ -160,7 +165,7 @@ R019–R024 只实现 3.0。`VERSION_SUPPORT` 登记 `("3.0",)`，任务给其�
 | --- | --- | --- |
 | R019 | 5 | 正面 pass、背面 reject、缺正面视图、型号不可读、材料无 face_id |
 | R020 | 5 | 本体 pass、包装 reject、不可读、缺失、角色不明 |
-| R021 | 7 | `same_label` 事实 pass/reject、对象层同标签/分标签、无信号、缺型号、缺编号 |
+| R021 | 9 | `same_label` 事实 pass/reject、对象层同标签/分标签、无信号、缺型号（结构确认/未确认）、缺编号 |
 | R022 | 6 | 79 附签 pass、90 外包装 pass、90 附签 reject、尺寸缺失、载体未知、编号缺失 |
 | R023 | 5 | 无切线 pass、穿字段 reject、穿空白 pass、未同时承载 not_applicable、无 bbox |
 | R024 | 6 | 上半区、中线、下半区、非标准视图、非练习盒、场景缺失 |
@@ -169,15 +174,15 @@ R019–R024 只实现 3.0。`VERSION_SUPPORT` 登记 `("3.0",)`，任务给其�
 
 ## 8. 已知边界
 
-### 8.1 R021 的公开四例无法全部对齐 gold
+### 8.1 R021 的公开四例与视觉核验
 
 DEV-32（同标签，gold pass）、DEV-33（分标签，gold reject）、DEV-35（边界未知，gold
-ambiguous）三例的两个字段框形状相同、只差平移，标签边界不在证据里。A 侧没有对象层时
-统一判 `same_label_unknown`（ambiguous），因此 DEV-32/33 与 gold 不一致，DEV-34/35 一致。
-
-这是**证据缺口**而不是判定口径问题：补上 `same_label` 事实或 label 对象后，同一批单元
-会分别得到 pass / reject / ambiguous。测试里把这一差异固化成期望值，改实现时不会悄悄
-“对齐”成 gold。
+ambiguous）三例的两个字段框形状相同、只差平移。A 侧的前两级信号（`same_label` 事实、
+对象层）不给结论时，用 `team_a_graphics` 对照片做标签矩形核验（§2.2 第 3 级）：
+同一矩形容纳两字段 → pass，各自独立矩形 → reject，无图/无矩形 → ambiguous。
+真实链路上四例与 gold 一致（含 B 的 `same_label=true` 与 gold 冲突、由视觉核验改判
+reject 的一例）。视觉路径依赖 `_material_root` 与包装照片；两者都缺时落回
+`same_label_unknown`，这是证据缺口而不是判定口径问题。
 
 ### 8.2 R022 的尺寸只认申报值
 

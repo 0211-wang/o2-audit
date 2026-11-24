@@ -272,10 +272,18 @@ class R021Tests(unittest.TestCase):
                        evidence=[line_evidence("型号：EDU-753；材料编号：QLAB-753826")])
         self.assertEqual(("ambiguous", "same_label_unknown"), verdict(result))
 
-    def test_label_without_the_model_is_rejected(self):
+    def test_label_without_the_model_is_ambiguous_when_structure_unknown(self):
         result = judge(self._context(),
                        facts=[fact("material_number", "QLAB-753826")],
                        evidence=[line_evidence("材料编号：QLAB-753826")])
+        self.assertEqual(("ambiguous", "same_label_unknown"), verdict(result))
+
+    def test_fully_readable_label_without_the_model_is_rejected(self):
+        result = judge(self._context(),
+                       facts=[fact("material_number", "QLAB-753826", object_id="label-1"),
+                              fact("same_label", True, index=1)],
+                       evidence=[line_evidence("材料编号：QLAB-753826")],
+                       objects=[label_object("label-1")])
         self.assertEqual(("reject", "model_missing"), verdict(result))
 
     def test_label_without_the_material_number_is_rejected(self):

@@ -25,6 +25,10 @@
     },
     "facts_to_check": [
       {
+        "fact": "material_number",
+        "reading": "材料编号原文：QLAB- 前缀大写 + 6 位数字。"
+      },
+      {
         "fact": "occluded_field",
         "reading": "该规则读取的抽取器事实键：occluded_field。"
       },
