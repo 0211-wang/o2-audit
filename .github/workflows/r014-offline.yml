@@ -174,4 +174,5 @@ jobs:
           assert (out / "baseline" / "rule_ledger.csv").is_file()
           print("Container 5-command verification passed:", {"label": pred["label"], "annotation_status": ann["status"]})
           PY
+          docker run --rm -v "$WORK/outputs":/outputs:rw --entrypoint sh o2-audit:ci -c 'rm -rf /outputs/*'
           rm -rf "$WORK"
