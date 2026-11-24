@@ -125,10 +125,10 @@ jobs:
           docker run --rm --network none --read-only --tmpfs /tmp:rw,mode=1777 \
             --entrypoint python3 o2-audit:ci -B /app/tools/check_env.py --require-ocr
 
-          # 1. build
-          "${DOCKER_RUN[@]}" build --rules /inputs/rules.jsonl --config /app/config/team.json --out /outputs/baseline
+          # 1. build (explicit /app/run.sh invocation per official container spec)
+          "${DOCKER_RUN[@]}" /app/run.sh build --rules /inputs/rules.jsonl --config /app/config/team.json --out /outputs/baseline
 
-          # 2. infer (real RapidOCR + team_a judge under --network none & --read-only)
+          # 2. infer (direct subcommand invocation via ENTRYPOINT; real RapidOCR + team_a judge under --network none & --read-only)
           "${DOCKER_RUN[@]}" infer --input /inputs/tasks.jsonl --artifacts /outputs/baseline --out /outputs/predictions.jsonl
 
           # 3. annotate
