@@ -146,6 +146,26 @@ python -B app.py evaluate --plugin iteration_gate --inputs ALL_INPUTS --outputs 
 
 报告按官方 `quality.gate` 检查保护集新增联合错误、repair 准确率及执行失败与缺失，返回 `promotion_eligible`。正式候选选用由组织方验证和记录。
 
+上面两步已封装成两个命令，先构建后门禁，退出码可直接进 CI：
+
+```bash
+# 基线 / 候选分别在同一批公开任务上推理，再套官方 iteration_gate
+python -B tools/check_iteration_gate.py --base BASELINE_DIR --candidate CANDIDATE_DIR \
+  --inputs ALL_INPUTS --references PUBLIC_REFERENCES --repair-inputs REPAIR_JSONL \
+  --work WORK_DIR --out GATE_REPORT_JSON
+```
+
+P4 的两条端到端演练（需要官方资料包，没有时输出 `skipped` 并 exit 0）：
+
+```bash
+# 无依据建议 defer + 冲突建议 reject → no_change，并附公开集质量 1.0 证据
+python -B tools/drill_iteration_no_change.py --json
+# 错误阈值 80 毫米 → 反馈把配置校回 100 毫米 → 门禁放行 → 版本 activate/rollback
+python -B tools/drill_iteration_threshold.py --json
+```
+
+隐藏集纪律（策略路径不得读取隐藏标签或逐条反馈）由 `python -B tools/check_hidden_discipline.py` 审计，离线回归见 `tests/test_iteration_drill.py`。机制与逐条证据见 `docs/p4_iterate.md`。
+
 版本库把完整产物复制到内容哈希目录，以 SQLite 保存活动版本和历史。下列命令中的 SHA 是注册命令返回的产物根哈希。重复注册同一目录复用同一记录。
 
 ```bash
