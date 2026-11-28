@@ -129,20 +129,28 @@ def main():
     parser.add_argument(
         "--official-dir",
         type=Path,
-        default=os.environ.get("O2_OFFICIAL_DIR") or None,
-        help="Optional extracted official package root; defaults to the bundled 1.3.1 protocol",
+        default=None,
+        help="Optional extracted official package root; defaults to O2_OFFICIAL_DIR or the bundled 1.3.1 protocol",
+    )
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument(
+        "--official-dir",
+        dest="_sub_official_dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Optional extracted official package root; defaults to O2_OFFICIAL_DIR or the bundled 1.3.1 protocol",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    build_command = commands.add_parser("build", help="Build versioned rule/config artifacts")
+    build_command = commands.add_parser("build", parents=[sub_common], help="Build versioned rule/config artifacts")
     for name in ("rules", "config", "out"):
         build_command.add_argument(f"--{name}", type=Path, required=True)
-    infer_command = commands.add_parser("infer", help="Run the A/B adapters and write official predictions")
+    infer_command = commands.add_parser("infer", parents=[sub_common], help="Run the A/B adapters and write official predictions")
     for name in ("input", "artifacts", "out"):
         infer_command.add_argument(f"--{name}", type=Path, required=True)
-    annotate_command = commands.add_parser("annotate", help="Extract annotation targets using the active rule artifacts")
+    annotate_command = commands.add_parser("annotate", parents=[sub_common], help="Extract annotation targets using the active rule artifacts")
     for name in ("input", "targets", "artifacts", "out"):
         annotate_command.add_argument(f"--{name}", type=Path, required=True)
-    evaluate = commands.add_parser("evaluate", help="Run registered evaluation plugins on a frozen input set")
+    evaluate = commands.add_parser("evaluate", parents=[sub_common], help="Run registered evaluation plugins on a frozen input set")
     evaluate.add_argument("--plugin", action="append", required=True, help="Registered plugin ID (repeatable)")
     for name in ("inputs", "outputs", "references", "out"):
         evaluate.add_argument(f"--{name}", type=Path, required=True)
@@ -150,38 +158,42 @@ def main():
     evaluate.add_argument("--artifacts", type=Path, help="Optional built artifact root or version store to verify artifact_version binding")
     evaluate.add_argument("--baseline-outputs", type=Path, help="Earlier predictions for the same tasks")
     evaluate.add_argument("--repair-inputs", type=Path, help="Public repair tasks within the evaluation batch")
-    impact = commands.add_parser("impact", help="Analyze transitive shared-capability and rule-parameter rebuild scope")
+    impact = commands.add_parser("impact", parents=[sub_common], help="Analyze transitive shared-capability and rule-parameter rebuild scope")
     for name in ("rules", "before-config", "after-config"):
         impact.add_argument(f"--{name}", type=Path, required=True)
     impact.add_argument("--out", type=Path, help="Optional JSON report path")
-    iteration = commands.add_parser("iterate", help="Build a separate candidate bound to teacher feedback")
+    iteration = commands.add_parser("iterate", parents=[sub_common], help="Build a separate candidate bound to teacher feedback")
     for name in ("base", "feedback", "input", "out"):
         iteration.add_argument(f"--{name}", type=Path, required=True)
-    version = commands.add_parser("version", help="Register, activate and roll back persistent artifact snapshots")
+    version = commands.add_parser("version", parents=[sub_common], help="Register, activate and roll back persistent artifact snapshots")
     version.add_argument("--store", type=Path, required=True)
     actions = version.add_subparsers(dest="action", required=True)
-    register = actions.add_parser("register")
+    register = actions.add_parser("register", parents=[sub_common])
     register.add_argument("--artifacts", type=Path, required=True)
-    actions.add_parser("list")
+    actions.add_parser("list", parents=[sub_common])
     for action in ("activate", "rollback"):
-        select = actions.add_parser(action)
+        select = actions.add_parser(action, parents=[sub_common])
         select.add_argument("--sha256", required=True)
         select.add_argument("--expected-active")
-    batch = commands.add_parser("batch-build", help="Build per-rule jobs with persistent retry and recovery")
+    batch = commands.add_parser("batch-build", parents=[sub_common], help="Build per-rule jobs with persistent retry and recovery")
     for name in ("rules", "config", "store", "out"):
         batch.add_argument(f"--{name}", type=Path, required=True)
     batch.add_argument("--limit", type=int, help="Process this many unfinished jobs, then checkpoint")
     batch.add_argument("--retry-failed", action="store_true")
-    status = commands.add_parser("batch-status", help="Inspect persistent batch jobs and attempts")
+    status = commands.add_parser("batch-status", parents=[sub_common], help="Inspect persistent batch jobs and attempts")
     status.add_argument("--store", type=Path, required=True)
     status.add_argument("--batch-id", required=True)
     status.add_argument("--status", choices=("pending", "running", "completed", "error"))
-    serve = commands.add_parser("serve", help="Start the local offline product Web UI and REST API")
+    serve = commands.add_parser("serve", parents=[sub_common], help="Start the local offline product Web UI and REST API")
     serve.add_argument("--workspace", type=Path, default=Path("runs/product-ui"))
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--plugin-dir", type=Path, default=DEFAULT_PLUGINS)
     args = parser.parse_args()
+    official_dir = getattr(args, "_sub_official_dir", None) or args.official_dir
+    if official_dir is None and os.environ.get("O2_OFFICIAL_DIR"):
+        official_dir = Path(os.environ["O2_OFFICIAL_DIR"])
+    args.official_dir = official_dir
 
     try:
         if args.command == "serve":
