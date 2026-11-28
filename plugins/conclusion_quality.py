@@ -6,7 +6,8 @@ def evaluate(inputs, outputs, references, context):
     # metric checks duplicate reference IDs, input membership and rule versions.
     if len(inputs) != len(references):
         raise ValueError("Each scheduled input must have one reference")
-    result = metric(references, outputs, inputs)
+    artifact_versions = context.get("artifact_versions") if isinstance(context, dict) else None
+    result = metric(references, outputs, inputs, artifact_versions)
     correct = set(result.pop("correct_ids"))
     outcomes = result.pop("outcomes")
     issues = result.pop("issues")

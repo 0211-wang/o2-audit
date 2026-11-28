@@ -26,6 +26,10 @@ jobs:
         run: python -m pip install -r requirements.lock
       - name: Compile Python sources
         run: python -m compileall -q .
+      - name: Check SOP and 60-rule ledgers
+        run: |
+          python -B tools/check_sop.py
+          python -B tools/build_ledger.py --check
       - name: Run shared R014 checks
         run: |
           flags=()
@@ -37,3 +41,138 @@ jobs:
             fi
           fi
           python -B tools/check_r014_offline.py "${flags[@]}"
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build Linux amd64 container image (with OCR)
+        run: docker build -t o2-audit:ci .
+      - name: Verify non-root, offline, read-only container across 5 official commands
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          mkdir -p "$WORK/inputs/assets" "$WORK/outputs"
+          chmod 755 "$WORK/inputs" "$WORK/inputs/assets"
+          chmod 777 "$WORK/outputs"
+
+          # Copy existing ASCII label fixture for real OCR + five-command container smoke
+          cp tests/fixtures/sample_label.png "$WORK/inputs/assets/label.png"
+          chmod 644 "$WORK/inputs/assets/label.png"
+
+          python3 - "$WORK/inputs" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          inp = Path(sys.argv[1])
+          rules = [
+              {"rule_id": "R014", "version": "3.0", "rule_text": "包装批次号须为真实公历日期 YYYYMMDD 加半角连字符与三位数字流水号。"}
+          ]
+          (inp / "rules.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rules), encoding="utf-8")
+
+          task = {
+              "audit_unit_id": "ci_docker_unit_1",
+              "sample_id": "ci_sample_1",
+              "rule_id": "R014",
+              "rule_version": "3.0",
+              "review_date": "2026-11-24",
+              "metadata": {"power_mode": "可充电"},
+              "materials": [{
+                  "material_id": "mat_pkg_1",
+                  "role": "package_photos",
+                  "relative_path": "assets/label.png",
+                  "media_type": "image/png",
+                  "page_index": 1,
+              }],
+          }
+          (inp / "tasks.jsonl").write_text(json.dumps(task, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          target = {
+              "annotation_id": "ci_ann_1",
+              "audit_unit_id": "ci_docker_unit_1",
+              "material_id": "mat_pkg_1",
+              "page_index": 1,
+              "target": "提取指定材料中的型号完整文本行",
+              "value_type": "string_or_null",
+              "normalization": "unicode_nfkc_strip",
+              "bbox_format": "normalized_xyxy",
+          }
+          (inp / "targets.jsonl").write_text(json.dumps(target, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          ref = {
+              "audit_unit_id": "ci_docker_unit_1",
+              "rule_id": "R014",
+              "rule_version": "3.0",
+              "label": "ambiguous",
+              "applicability": "applicable",
+          }
+          (inp / "references.jsonl").write_text(json.dumps(ref, ensure_ascii=False) + "\n", encoding="utf-8")
+          PY
+
+          DOCKER_RUN=(
+            docker run --rm
+            --network none
+            --read-only
+            --tmpfs /tmp:rw,mode=1777
+            -v "$WORK/inputs":/inputs:ro
+            -v "$WORK/outputs":/outputs:rw
+            o2-audit:ci
+          )
+
+          # 0. Verify non-root UID 65534 and OCR runtime inside container
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,mode=1777 \
+            --entrypoint python3 o2-audit:ci -B /app/tools/check_env.py --require-ocr
+
+          # 1. build (explicit /app/run.sh invocation per official container spec)
+          "${DOCKER_RUN[@]}" /app/run.sh build --rules /inputs/rules.jsonl --config /app/config/team.json --out /outputs/baseline
+
+          # 2. infer (direct subcommand invocation via ENTRYPOINT; real RapidOCR + team_a judge under --network none & --read-only)
+          "${DOCKER_RUN[@]}" infer --input /inputs/tasks.jsonl --artifacts /outputs/baseline --out /outputs/predictions.jsonl
+
+          # 3. annotate
+          "${DOCKER_RUN[@]}" annotate --input /inputs/tasks.jsonl --targets /inputs/targets.jsonl --artifacts /outputs/baseline --out /outputs/annotations.jsonl
+
+          # 4. iterate (verify baseline root hash stays untouched)
+          BASE_SHA=$(python3 src/official_protocol/02_协议与评分/校验工具/artifact_hash.py "$WORK/outputs/baseline")
+          python3 - "$WORK/inputs/feedback.json" "$BASE_SHA" <<'PY'
+          import json, sys
+          from pathlib import Path
+          Path(sys.argv[1]).write_text(json.dumps({
+              "schema_version": "1.3.1",
+              "feedback_id": "ci_fb_1",
+              "base_artifact_sha256": sys.argv[2],
+              "items": [{
+                  "packet_id": "pkt_1",
+                  "audit_unit_id": "ci_docker_unit_1",
+                  "teacher_proposal": "保持现有批次号核验规则。",
+                  "teacher_source": "ci",
+              }],
+          }, ensure_ascii=False), encoding="utf-8")
+          PY
+          "${DOCKER_RUN[@]}" iterate --base /outputs/baseline --feedback /inputs/feedback.json --input /inputs/tasks.jsonl --out /outputs/candidate
+          AFTER_SHA=$(python3 src/official_protocol/02_协议与评分/校验工具/artifact_hash.py "$WORK/outputs/baseline")
+          test "$BASE_SHA" = "$AFTER_SHA"
+
+          # 5. evaluate (isolated subprocess plugins inside read-only container)
+          "${DOCKER_RUN[@]}" evaluate --plugin quality --plugin evidence_basis --artifacts /outputs/baseline \
+            --inputs /inputs/tasks.jsonl --outputs /outputs/predictions.jsonl --references /inputs/references.jsonl \
+            --out /outputs/report.json
+
+          python3 - "$WORK/outputs" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          pred = json.loads((out / "predictions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+          assert pred["execution_status"] == "completed", pred
+          ann = json.loads((out / "annotations.jsonl").read_text(encoding="utf-8").splitlines()[0])
+          assert ann["label"] == pred["label"], (ann, pred)
+          ev = json.loads((out / "report.json").read_text(encoding="utf-8"))
+          assert all(not r["errors"] for r in ev["reports"]), ev
+          assert (out / "baseline" / "sop" / "R014_3.0.json").is_file()
+          assert (out / "baseline" / "rule_ledger.csv").is_file()
+          print("Container 5-command verification passed:", {"label": pred["label"], "annotation_status": ann["status"]})
+          PY
+          docker run --rm -v "$WORK/outputs":/outputs:rw --entrypoint sh o2-audit:ci -c 'rm -rf /outputs/*'
+          rm -rf "$WORK"

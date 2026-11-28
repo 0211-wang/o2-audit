@@ -9,7 +9,8 @@ import tempfile
 import time
 import unittest
 
-from src.artifacts import load_artifacts
+from src.artifacts import OFFICIAL_LEDGER_COLUMNS, load_artifacts
+from src.dependencies import DEFAULT_CAPABILITIES
 from src.protocol import Protocol
 
 
@@ -173,6 +174,113 @@ class BatchBuildTests(unittest.TestCase):
         self.assertEqual(summary["run"], {"attempted": 2, "reused": 1})
         second = next(job for job in recovered["jobs"] if job["rule_id"]=="R002")
         self.assertEqual([a["status"] for a in second["attempts"]], ["interrupted","completed"])
+
+    def test_artifact_companions_idempotency_and_rule_threshold_isolation(self):
+        """B-BUILD-01 + B-BUILD-04: deterministic SOP/ledger companions and B001 version-scoped threshold rebuilds."""
+        import csv
+
+        rules = [
+            {"rule_id": "B001", "version": "3.0", "rule_text": "基础规则 3.0：包装最长边小于 100 毫米可使用附签。"},
+            {"rule_id": "B001", "version": "3.1", "rule_text": "基础规则 3.1：包装最长边小于 80 毫米可使用附签。"},
+            {"rule_id": "R014", "version": "3.0", "rule_text": "进阶规则 R014：批次号格式与公历日期核验。"},
+            {"rule_id": "R025", "version": "3.0", "rule_text": "进阶规则 R025：空心圆图形标志完整性核验。"},
+        ]
+        self.rules.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rules), encoding="utf-8")
+        cfg = {
+            "mode": "team",
+            "extractor": "src.evidence.ocr_full:extract",
+            "judge": "team_a:judge",
+            "capabilities": dict(DEFAULT_CAPABILITIES),
+            "rules": {"B001": {"thresholds_mm": {"3.0": 100, "3.1": 80}}},
+        }
+        self.config.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        # 1. Deterministic single build & companion files (SOP + 11-col rule_ledger.csv + manifest)
+        b1, b2 = self.root / "b1", self.root / "b2"
+        self.run_cli("build", "--rules", self.rules, "--config", self.config, "--out", b1)
+        self.run_cli("build", "--rules", self.rules, "--config", self.config, "--out", b2)
+        self.assertEqual(self.protocol.path_digest(b1), self.protocol.path_digest(b2))
+        self.assertTrue((b1 / "sop" / "B001_3.0.json").is_file())
+        self.assertTrue((b1 / "sop" / "B001_3.1.json").is_file())
+        with (b1 / "rule_ledger.csv").open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            self.assertEqual(tuple(reader.fieldnames or ()), OFFICIAL_LEDGER_COLUMNS)
+            self.assertEqual(len(list(reader)), 4)
+
+        # 2. B-BUILD-04: changing B001@3.1 threshold ONLY rebuilds B001@3.1; B001@3.0, R014, R025 reuse hashes
+        first_sum, _, first_out = self.build("b001-base")
+        self.assertEqual(first_sum["run"], {"attempted": 4, "reused": 0})
+        cfg_updated = json.loads(json.dumps(cfg))
+        cfg_updated["rules"]["B001"]["thresholds_mm"]["3.1"] = 75
+        cfg_after_path = self.root / "config_after_b001.json"
+        cfg_after_path.write_text(json.dumps(cfg_updated, ensure_ascii=False), encoding="utf-8")
+
+        impact_res = self.run_cli(
+            "impact", "--rules", self.rules, "--before-config", self.config, "--after-config", cfg_after_path,
+        )
+        impact = json.loads(impact_res.stdout)
+        self.assertEqual([r["rule_key"] for r in impact["affected_rules"]], ["B001@3.1"])
+        self.assertEqual(impact["reused_count"], 3)
+
+        self.config.write_text(json.dumps(cfg_updated, ensure_ascii=False), encoding="utf-8")
+        second_sum, _, second_out = self.build("b001-updated")
+        self.assertEqual(second_sum["run"], {"attempted": 1, "reused": 3})
+        old_art = load_artifacts(first_out, self.protocol)
+        new_art = load_artifacts(second_out, self.protocol)
+        self.assertNotEqual(old_art[("B001", "3.1")]["sha256"], new_art[("B001", "3.1")]["sha256"])
+        for untouched in (("B001", "3.0"), ("R014", "3.0"), ("R025", "3.0")):
+            self.assertEqual(old_art[untouched]["sha256"], new_art[untouched]["sha256"])
+
+    def test_transitive_capability_impact_and_10_rule_selective_rebuild(self):
+        """A-INCR-02: impact list equals real transitive dependency closure, and 10-rule clean rebuild succeeds."""
+        sampled_ids = ("R001", "R010", "R014", "R021", "R023", "R025", "R026", "R029", "R037", "R048")
+        self.rules.write_text(
+            "".join(
+                json.dumps({"rule_id": rid, "version": "3.0", "rule_text": f"规则 {rid} 抽样重建验证原文。"}, ensure_ascii=False) + "\n"
+                for rid in sampled_ids
+            ),
+            encoding="utf-8",
+        )
+        before_cfg = {
+            "mode": "team",
+            "extractor": "src.evidence.ocr_full:extract",
+            "judge": "team_a:judge",
+            "capabilities": dict(DEFAULT_CAPABILITIES),
+        }
+        before_path = self.root / "before_cap.json"
+        after_path = self.root / "after_cap.json"
+        before_path.write_text(json.dumps(before_cfg), encoding="utf-8")
+        self.config.write_text(json.dumps(before_cfg), encoding="utf-8")
+
+        initial_sum, _, initial_out = self.build("ten-clean")
+        self.assertTrue(initial_sum["complete"])
+        self.assertEqual(initial_sum["run"], {"attempted": 10, "reused": 0})
+
+        # Bump model_normalization -> must transitively rebuild R023 (via bbox_geometry -> field_evidence_reader -> model_normalization)
+        # while keeping pure graphics rules (R025, R026, R029) untouched!
+        after_cfg = json.loads(json.dumps(before_cfg))
+        after_cfg["capabilities"]["model_normalization"] = "1.1.0"
+        after_path.write_text(json.dumps(after_cfg), encoding="utf-8")
+
+        impact_res = self.run_cli(
+            "impact", "--rules", self.rules, "--before-config", before_path, "--after-config", after_path,
+        )
+        impact = json.loads(impact_res.stdout)
+        affected_ids = {r["rule_id"] for r in impact["affected_rules"]}
+        reused_ids = {r["rule_id"] for r in impact["reused_rules"]}
+        self.assertIn("R023", affected_ids)  # 2-hop indirect dependent included
+        self.assertEqual(reused_ids, {"R025", "R026", "R029"})  # pure graphics rules reused
+
+        self.config.write_text(json.dumps(after_cfg), encoding="utf-8")
+        selective_sum, _, selective_out = self.build("ten-selective")
+        self.assertEqual(selective_sum["run"], {"attempted": len(affected_ids), "reused": len(reused_ids)})
+
+        old_art = load_artifacts(initial_out, self.protocol)
+        new_art = load_artifacts(selective_out, self.protocol)
+        for rid in affected_ids:
+            self.assertNotEqual(old_art[(rid, "3.0")]["sha256"], new_art[(rid, "3.0")]["sha256"])
+        for rid in reused_ids:
+            self.assertEqual(old_art[(rid, "3.0")]["sha256"], new_art[(rid, "3.0")]["sha256"])
 
 
 if __name__ == "__main__":

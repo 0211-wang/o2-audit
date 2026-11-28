@@ -1,6 +1,18 @@
 # O2 商品审核官
 
-R014 使用共享联调检查。B001 正在接入对象关系和标注。C 维护 `build`、`infer`、`annotate`、产物哈希和逐单元 trace。三人从同一版 `main` 分别开发，用共享夹具检查接口，在合并候选上验证真实链路。
+本项目按《O2 三人团队工程规范 v1.1》（已归档于 [docs/spec/README.md](docs/spec/README.md)）与官方协议 `1.3.1` 实现完整的五类官方命令（`build` / `infer` / `annotate` / `iterate` / `evaluate`）、B001 双版本与 60 条进阶规则判定、SOP/建设台账、版本回滚、共享能力传递依赖增量重建、评估插件隔离以及本地离线产品控制台（`app.py serve`）。
+
+### 五类官方命令入口速查
+
+```bash
+python -B app.py build --rules RULES_JSONL --config CONFIG_JSON --out BUILD_DIR
+python -B app.py infer --input INPUT_JSONL --artifacts BUILD_DIR --out PREDICTIONS_JSONL
+python -B app.py annotate --input INPUT_JSONL --targets TARGETS_JSONL --artifacts BUILD_DIR --out ANNOTATIONS_JSONL
+python -B app.py iterate --base BUILD_DIR --feedback FEEDBACK_JSON --input REPAIR_JSONL --out CANDIDATE_DIR
+python -B app.py evaluate --plugin PLUGIN_ID --inputs INPUT_JSONL --outputs PREDICTIONS_JSONL --references REFERENCES_JSONL --out REPORT_JSON
+```
+
+容器统一入口为 `/app/run.sh`（等价转发至 `python3 -B app.py "$@"`）。本地可操作产品控制台通过 `python -B app.py serve --workspace runs/product-ui --host 127.0.0.1 --port 8765` 启动并在浏览器访问 `http://127.0.0.1:8765`。
 
 ## 1. 安装与共享测试
 
@@ -74,11 +86,11 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 
 ## 4. 交接时核对
 
-- 2026-11-14 在 macOS ARM64、Python 3.11.18 环境跑过六项集成测试。Mock 演示生成七条预测，含一次模拟读图失败。官方校验报告的 `issues` 和 `missing_ids` 均为空。
-- `artifact_manifest.json` 按规则 ID 和版本记录真实 policy 文件及 SHA-256，`infer` 在运行前重新核对文件摘要。A 的判断函数收到该 policy 的规则与配置。
-- `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
-- 当前产物哈希覆盖规则和配置。联调时记录 A、B 的代码提交及模型配置，正式发布还需冻结适配器代码和运行环境。依赖锁在 macOS ARM64、Python 3.11 上实测，Windows 和 Linux 的安装验证留到对应机器上。
-- `annotate` 和 `evaluate` 的命令见第 6、7 节。`iterate` 和版本恢复见第 8 节。产品操作仍需按 P-TASK 逐项验收。
+- 2026-11-24 在 macOS ARM64、Python 3.11.18 环境完成全量单测、R014 真图验收（4/4 + 故障隔离）、B001 双版本联调（公开集 20/20）、标注同源验收（3/3，IoU 全部 ≥ 0.5）、迭代链路校验与 64 单元公开开发集回归（官方校验器 `issues=[]`、`missing_ids=[]`）。
+- `build` / `batch-build` / `iterate` 产物目录均包含可执行 `engine/*.json`、确定性 `sop/*.json`（含 `sop` 与 `build_policy`）、11 列官方格式 `rule_ledger.csv` 以及 `artifact_manifest.json`；`infer` 在运行前逐项复核文件 SHA-256，并在 `.trace.jsonl` 中记录包含规则版本、产物哈希与全部材料内容 SHA-256 的 `cache_key`（防止跨版本或材料变更冒用旧结论）。
+- `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、`cache_key`、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
+- 规则特有参数（如 B001 各版本毫米阈值）与 7 类共享能力版本（`capabilities`）按规则真实 AST 传递依赖切片写入每条 policy，配合 `app.py impact` 与 `batch-build` 实现精确传递依赖选择性重建与无关规则哈希复用。
+- `annotate` 和 `evaluate` 的命令见第 6、7 节。`iterate` 和版本恢复见第 8 节。产品控制台操作见第 10 节。
 
 ## 5. 合并流程
 
@@ -122,7 +134,7 @@ python -B app.py evaluate --plugin quality --inputs "$dev_data/inputs/audit_inpu
 
 每个插件在 `plugins/<插件ID>.json` 注册，也可用 `--plugin-dir` 指定另一注册目录。清单字段见 [quality.json](plugins/quality.json)，入口签名为 `evaluate(inputs, outputs, references, context)`。设置 `"enabled": false` 跳过调用。重复传入 `--plugin` 时，各插件独立执行，批量结果保存在 `reports`。任何插件失败都会留下错误报告并使批次返回非零。
 
-本地运行器为每个插件创建独立进程和临时工作目录，传入 JSON 副本并检测输入改动。可用 `PLUGIN_TIMEOUT_SECONDS` 设置本次调用时限。需要限制文件系统权限或网络访问时，由评测环境提供只读挂载等操作系统级隔离。正式评测标签由组织方保管。B 的证据内容插件待注册验收。
+本地运行器为每个插件创建独立进程和临时工作目录，传入 JSON 副本并检测输入改动。可用 `PLUGIN_TIMEOUT_SECONDS` 设置本次调用时限，也可附加 `--artifacts BUILD_DIR` 让 `quality` 插件同时核验 `artifact_version` 与已构建产物清单的一致性。`plugins/` 下已注册 `quality`（结论质量）、`evidence_basis`（证据依据与内容相关性核验）与 `iteration_gate`（迭代门禁）三个评估插件。需要限制文件系统权限或网络访问时，由评测环境提供只读挂载等操作系统级隔离。正式评测标签由组织方保管。
 
 ## 8. 反馈候选与版本恢复
 
@@ -209,7 +221,13 @@ python -B app.py batch-build --rules RULES_JSONL --config CONFIG_JSON --store BU
 }
 ```
 
-本轮增量根据规则和生效配置选择重建范围，无关规则复用原 policy 哈希。共享能力的传递依赖、正式有效覆盖和 16 项产品操作继续按工程计划验收。构建 completed 表示已生成并复核产物；有效覆盖还要求对应规则的预定单元全部合法完成并有可回查轨迹。
+`rule_config` 按规则真实 AST 传递依赖图（`src/dependencies.py`）仅将当前规则使用的共享能力版本（`capabilities`）与专属参数（如 `B001` 对应版本的 `thresholds_mm`）冻结进该规则 policy。可通过 `impact` 子命令分析任意配置/能力变更的传递依赖影响范围，并由 `batch-build` 自动执行选择性重建、复用无关规则原 policy 哈希：
+
+```bash
+python -B app.py impact --rules RULES_JSONL --before-config BEFORE_JSON --after-config AFTER_JSON
+```
+
+构建 completed 表示已生成并复核产物；有效覆盖还要求对应规则的预定单元全部合法完成并有可回查轨迹。
 
 C 将多个内部证据 ID 指向的相同材料、源页、事实和区域合并成一条官方证据，原始引用保存在 trace 的 `evidence_refs` 与 `evidence_sources`。未知证据 ID、错误页和非法框继续返回执行故障。
 
@@ -225,6 +243,6 @@ python -B app.py serve --workspace runs/product-ui --host 127.0.0.1 --port 8765
 - **五大固定入口（P-UX-01）**：页面顶部快捷栏常驻 `导入全部规则`（P-TASK-01）、`单条真实构建`（P-TASK-04）、`证据定位`（P-TASK-07）、`候选激活`（P-TASK-13）、`版本回滚`（P-TASK-14）。
 - **五种核心视图（P-UX-04）**：`规则管理`、`构建状态`、`审核证据`、`版本比较`、`插件配置`。
 - **同屏五项可解释信息（P-UX-02）**：规则 ID/版本、冻结产物中的规则原文与 SHA-256（P-TASK-08）、结论与具体理由（自动关联 `sop/*.json` 的 `label_conditions` 条款说明）、原图材料/源页与归一化 `bbox` 画布高亮（P-TASK-07，兼容 B 抽取与 A 图形 `evidence_items`）、执行产物版本/哈希与 trace。
-- **R001–R060 建设台账（A-INCR-01）**：仓库常驻严格 60 行台账 [docs/rule_ledger_60.csv](docs/rule_ledger_60.csv)（由 `python -B tools/build_ledger.py` 生成、`--check` 与 `tests/test_ledger_60.py` 防漂移校验），同时规则管理页内置 60 条进阶规则 + B001 双版本动态状态台账并支持导出 CSV/JSON（`GET /api/ledger/export`）。
+- **R001–R060 建设台账（A-INCR-01 / A-REUSE-02）**：仓库同步维护详版工程台账 [docs/rule_ledger_60.csv](docs/rule_ledger_60.csv) 与官方 11 列模板台账 [docs/official_60_ledger.csv](docs/official_60_ledger.csv)（由 `python -B tools/build_ledger.py` 生成、`--check` 与 `tests/test_ledger_60.py` 防漂移校验），同时规则管理页内置动态状态台账并支持导出 `format=csv` / `format=official_csv` / `format=json`（`GET /api/ledger/export`）及变更影响分析（`POST /api/builds/impact`）。
 - **三类结构化异常反馈（P-UX-03）**：坏规则导入（精确行号与错误码，保留合法规则）、构建失败（失败任务与异常导入汇总、幂等重试与中断续跑恢复）、评估插件失败（失败隔离、一键禁用与健康插件重跑）。
 - **重启持久化（P-TASK-16）**：重启 `app.py serve --workspace <同一目录>` 后，规则与导入批次、构建批次与任务尝试、审核运行与评估报告、版本快照与切换历史以及插件开关全部原样恢复且 ID 不变。

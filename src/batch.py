@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .artifacts import (
     _check_config, _inspect_path, _json_bytes, _read_bytes, _rule_key,
-    build, load_artifacts, rule_config,
+    build, load_artifacts, rule_config, write_artifact_companions,
 )
 
 
@@ -19,7 +19,7 @@ def _connect(store):
     store.mkdir(parents=True, exist_ok=True)
     _inspect_path(store)
     database = store / "builds.sqlite3"
-    _inspect_path(database, missing_ok=True)
+    _inspect_path(database, missing_ok=True, base=store)
     connection = sqlite3.connect(database, timeout=30)
     connection.row_factory = sqlite3.Row
     connection.executescript("""
@@ -108,7 +108,7 @@ def _cached(store, job, protocol):
 def _execute(store, job, protocol):
     staging = store / "staging"
     staging.mkdir(exist_ok=True)
-    _inspect_path(staging)
+    _inspect_path(staging, base=store)
     with tempfile.TemporaryDirectory(prefix="build-", dir=staging) as temporary:
         root = Path(temporary).resolve()
         policy = protocol.strict_loads(bytes(job["policy"]).decode("utf-8"))
@@ -119,10 +119,10 @@ def _execute(store, job, protocol):
         build(rules_path, config_path, root / "artifact", protocol)
         objects = store / "objects"
         objects.mkdir(exist_ok=True)
-        _inspect_path(objects)
+        _inspect_path(objects, base=store)
         destination = objects / job["job_id"]
         if destination.exists():
-            _inspect_path(destination)
+            _inspect_path(destination, base=store)
             shutil.rmtree(destination)
         (root / "artifact").rename(destination)
         if not _cached(store, job, protocol):
@@ -132,7 +132,7 @@ def _execute(store, job, protocol):
 def _run(store, batch_id, connection, protocol, *, limit=None, retry=False):
     # The separate database holds the worker lock. OS process termination releases it.
     lock_path = store / "worker.sqlite3"
-    _inspect_path(lock_path, missing_ok=True)
+    _inspect_path(lock_path, missing_ok=True, base=store)
     lock = sqlite3.connect(lock_path, timeout=0)
     try:
         try:
@@ -149,9 +149,9 @@ def _run(store, batch_id, connection, protocol, *, limit=None, retry=False):
             connection.execute("UPDATE jobs SET status='pending' WHERE status='running'")
         staging = store / "staging"
         if staging.exists():
-            _inspect_path(staging)
+            _inspect_path(staging, base=store)
             for abandoned in staging.iterdir():
-                _inspect_path(abandoned)
+                _inspect_path(abandoned, base=store)
                 if abandoned.is_dir() and abandoned.name.startswith("build-"):
                     shutil.rmtree(abandoned)
         jobs = connection.execute(
@@ -231,6 +231,7 @@ def _export(out, store, report, protocol):
         engine = out / "engine"
         engine.mkdir()
         entries = []
+        policies = {}
         for job in report["jobs"]:
             if job["status"] != "completed":
                 continue
@@ -244,6 +245,12 @@ def _export(out, store, report, protocol):
                 "rule_id": job["rule_id"], "rule_version": job["rule_version"],
                 "artifact_version": artifact["artifact_version"], "path": relative, "sha256": artifact["sha256"],
             })
+            policies[(job["rule_id"], job["rule_version"])] = {
+                "rule": artifact["rule"],
+                "config": artifact["config"],
+            }
+        if entries:
+            write_artifact_companions(out, entries, policies)
         (out / "artifact_manifest.json").write_bytes(_json_bytes({"entries": entries}))
         (out / "batch_report.json").write_bytes(_json_bytes(report))
         if entries:
