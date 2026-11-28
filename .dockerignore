@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.env
+.DS_Store
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+artifacts/
+runs/
+data/

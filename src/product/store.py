@@ -21,6 +21,9 @@ import sys
 import threading
 from uuid import uuid4
 
+from ..artifacts import OFFICIAL_LEDGER_COLUMNS, rule_config
+from ..dependencies import analyze_config_impact, rule_capabilities
+
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 BUNDLED_OFFICIAL_DIR = PROJECT_DIR / "src" / "official_protocol"
@@ -44,21 +47,34 @@ def _rule_sort_key(rule_id: str, rule_version: str) -> tuple[int, str, str]:
     return (group, rule_id, rule_version)
 
 
-def _inspect_no_symlink(path: Path, *, missing_ok: bool = False):
-    absolute = path.absolute()
-    component = Path(absolute.anchor)
-    info = component.lstat()
-    for part in absolute.parts[1:]:
-        component /= part
-        try:
-            info = component.lstat()
-        except FileNotFoundError:
-            if missing_ok:
-                return None
-            raise
-        attrs = getattr(info, "st_file_attributes", 0)
-        if stat.S_ISLNK(info.st_mode) or attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Symbolic or redirected path is not accepted: {component}")
+def _check_not_symlink(target: Path, *, missing_ok: bool = False):
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    attrs = getattr(info, "st_file_attributes", 0)
+    if stat.S_ISLNK(info.st_mode) or attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        raise ValueError(f"Symbolic or redirected path is not accepted: {target}")
+    return info
+
+
+def _inspect_no_symlink(path: Path, *, missing_ok: bool = False, base: Path | None = None):
+    target = Path(os.path.abspath(path))
+    if base is None:
+        return _check_not_symlink(target, missing_ok=missing_ok)
+    anchor = Path(os.path.abspath(base))
+    info = _check_not_symlink(anchor, missing_ok=missing_ok)
+    if info is None:
+        return None
+    rel = target.relative_to(anchor)
+    current = anchor
+    for part in rel.parts:
+        current = current / part
+        info = _check_not_symlink(current, missing_ok=missing_ok)
+        if info is None:
+            return None
     return info
 
 
@@ -1828,8 +1844,9 @@ class ProductStore:
         relative = matched.get("relative_path")
         if not self._helpers["safe_relative"](relative):
             raise ProductError(f"材料路径不安全: {material_id}", code="unsafe_material_path", target=material_id, status_code=403)
-        full_path = Path(run_row["input_root"]) / relative
-        info = _inspect_no_symlink(full_path)
+        input_root = Path(run_row["input_root"])
+        full_path = input_root / relative
+        info = _inspect_no_symlink(full_path, base=input_root)
         if not stat.S_ISREG(info.st_mode):
             raise ProductError(f"材料不是普通文件: {material_id}", code="invalid_material_file", target=material_id, status_code=404)
         data = full_path.read_bytes()
@@ -2283,6 +2300,11 @@ class ProductStore:
             bconn = sqlite3.connect(builds_db, timeout=30)
             bconn.row_factory = sqlite3.Row
             try:
+                attempt_sec_by_job: dict[str, float] = {}
+                for arow in bconn.execute(
+                    "SELECT job_id, SUM(COALESCE(latency_ms, 0)) AS total_ms FROM attempts GROUP BY job_id"
+                ).fetchall():
+                    attempt_sec_by_job[arow["job_id"]] = round(float(arow["total_ms"] or 0.0) / 1000.0, 6)
                 for row in bconn.execute(
                     "SELECT job_id, rule_id, rule_version, status FROM jobs ORDER BY rowid DESC"
                 ).fetchall():
@@ -2293,11 +2315,20 @@ class ProductStore:
                             "job_id": row["job_id"],
                             "status": row["status"],
                             "artifact_version": f"sha256-{row['job_id']}" if row["status"] == "completed" else None,
+                            "build_seconds": attempt_sec_by_job.get(row["job_id"]),
                         }
             finally:
                 bconn.close()
 
         infer_stats: dict[tuple[str, str], dict] = {}
+        with self._connect() as conn:
+            run_traces = {
+                r["run_id"]: r["trace_path"]
+                for r in conn.execute("SELECT run_id, trace_path FROM audit_runs").fetchall()
+            }
+            eval_rows = [
+                dict(r) for r in conn.execute("SELECT report_path FROM evaluations ORDER BY created_at DESC").fetchall()
+            ]
         for run in audit_runs:
             pred_path = Path(run["predictions_path"])
             if not pred_path.is_file():
@@ -2306,18 +2337,49 @@ class ProductStore:
                 rows = self._helpers["read_rows"](pred_path, missing_ok=True)
             except Exception:
                 continue
+            tr_path = run_traces.get(run["run_id"], "")
             for pred in rows:
                 if not isinstance(pred, dict):
                     continue
                 key = (pred.get("rule_id"), pred.get("rule_version"))
                 if not key[0] or not key[1]:
                     continue
-                bucket = infer_stats.setdefault(key, {"units": 0, "completed": 0, "errors": 0})
+                bucket = infer_stats.setdefault(key, {"units": 0, "completed": 0, "errors": 0, "trace_path": tr_path})
+                if not bucket.get("trace_path") and tr_path:
+                    bucket["trace_path"] = tr_path
                 bucket["units"] += 1
                 if pred.get("execution_status") == "completed":
                     bucket["completed"] += 1
                 else:
                     bucket["errors"] += 1
+
+        eval_metrics_by_key: dict[tuple[str, str], dict] = {}
+        for ev_row in eval_rows:
+            rp = Path(ev_row["report_path"])
+            if not rp.is_file():
+                continue
+            try:
+                raw_rep = json.loads(rp.read_text(encoding="utf-8"))
+                rep_list = raw_rep["reports"] if isinstance(raw_rep, dict) and "reports" in raw_rep else [raw_rep]
+                q_rep = next((x for x in rep_list if isinstance(x, dict) and x.get("plugin_id") == "quality" and not x.get("errors")), None)
+                if not q_rep:
+                    continue
+                grouped: dict[tuple[str, str], list[dict]] = {}
+                for diag in q_rep.get("diagnostics") or []:
+                    if isinstance(diag, dict) and diag.get("rule_id") and diag.get("rule_version"):
+                        grouped.setdefault((diag["rule_id"], diag["rule_version"]), []).append(diag)
+                for key, items in grouped.items():
+                    if key in eval_metrics_by_key or not items:
+                        continue
+                    total_n = len(items)
+                    correct_n = sum(1 for x in items if x.get("correct"))
+                    machine_n = sum(1 for x in items if x.get("outcome") in ("pass", "reject"))
+                    eval_metrics_by_key[key] = {
+                        "accuracy": round(correct_n / total_n, 6),
+                        "machine_review_rate": round(machine_n / total_n, 6),
+                    }
+            except Exception:
+                continue
 
         def build_entry(rule_id: str, rule_version: str, category: str) -> dict:
             rule_key = f"{rule_id}@{rule_version}"
@@ -2328,7 +2390,9 @@ class ProductStore:
             imp = imported_rows.get(rule_key)
             built = built_by_key.get((rule_id, rule_version))
             build_status = built["status"] if built else "not_built"
-            inf = infer_stats.get((rule_id, rule_version), {"units": 0, "completed": 0, "errors": 0})
+            inf = infer_stats.get((rule_id, rule_version), {"units": 0, "completed": 0, "errors": 0, "trace_path": ""})
+            evm = eval_metrics_by_key.get((rule_id, rule_version), {})
+            shared_caps = list(rule_capabilities(rule_id, team_a_path=self.project_dir / "team_a.py"))
             if build_status == "completed" and inf["completed"] > 0 and inf["errors"] == 0:
                 overall = "verified"
             elif build_status == "completed":
@@ -2353,6 +2417,13 @@ class ProductStore:
                 "build_status": build_status,
                 "job_id": built["job_id"] if built else None,
                 "artifact_version": built["artifact_version"] if built else None,
+                "artifact_sha256": built["job_id"] if built and built["status"] == "completed" else None,
+                "build_seconds": built.get("build_seconds") if built else None,
+                "trace_path": inf.get("trace_path") or None,
+                "shared_capabilities": ";".join(shared_caps),
+                "manual_edit_count": 0,
+                "accuracy": evm.get("accuracy"),
+                "machine_review_rate": evm.get("machine_review_rate"),
                 "infer_units": inf["units"],
                 "infer_completed": inf["completed"],
                 "infer_errors": inf["errors"],
@@ -2381,16 +2452,76 @@ class ProductStore:
         if fmt == "json":
             encoded = (json.dumps(ledger, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
             return encoded, "application/json; charset=utf-8", "o2_rule_ledger.json"
+        if fmt == "official_csv":
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=list(OFFICIAL_LEDGER_COLUMNS), lineterminator="\n")
+            writer.writeheader()
+            for r in ledger["advanced_rules"]:
+                writer.writerow({
+                    "rule_id": r["rule_id"],
+                    "rule_version": r["rule_version"],
+                    "build_status": r["build_status"],
+                    "artifact_version": r.get("artifact_version") or "",
+                    "artifact_sha256": r.get("artifact_sha256") or "",
+                    "trace_path": r.get("trace_path") or "",
+                    "shared_capabilities": r.get("shared_capabilities") or "",
+                    "build_seconds": "" if r.get("build_seconds") is None else r["build_seconds"],
+                    "manual_edit_count": r.get("manual_edit_count", 0),
+                    "accuracy": "" if r.get("accuracy") is None else r["accuracy"],
+                    "machine_review_rate": "" if r.get("machine_review_rate") is None else r["machine_review_rate"],
+                })
+            return buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", "official_60_ledger.csv"
         if fmt == "csv":
             rows = ledger["base_rules"] + ledger["advanced_rules"]
             buf = io.StringIO()
             fields = [
                 "category", "rule_id", "rule_version", "status", "sop_ready", "handler_ready",
-                "imported", "build_status", "artifact_version", "infer_units", "infer_completed", "infer_errors",
+                "imported", "build_status", "artifact_version", "shared_capabilities",
+                "manual_edit_count", "infer_units", "infer_completed", "infer_errors",
             ]
-            writer = csv.DictWriter(buf, fieldnames=fields)
+            writer = csv.DictWriter(buf, fieldnames=fields, lineterminator="\n")
             writer.writeheader()
             for r in rows:
                 writer.writerow({k: r.get(k) for k in fields})
             return buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", "o2_rule_ledger.csv"
         raise ProductError(f"不支持的台账导出格式: {fmt}", code="invalid_export_format", target="规则台账")
+
+    def analyze_build_impact(
+        self,
+        *,
+        before_config: dict | None = None,
+        after_config: dict | None = None,
+        rule_keys: list[str] | None = None,
+    ) -> dict:
+        default_cfg_path = self.project_dir / "config" / "team.json"
+        default_cfg = json.loads(default_cfg_path.read_text(encoding="utf-8")) if default_cfg_path.is_file() else {"mode": "mock"}
+        before_cfg = before_config if isinstance(before_config, dict) else default_cfg
+        if not isinstance(after_config, dict):
+            raise ProductError("请提供 after_config JSON 对象", code="missing_after_config", target="变更影响分析")
+
+        if rule_keys:
+            pairs = []
+            for rk in rule_keys:
+                if "@" not in str(rk):
+                    raise ProductError(f"非法规则标识: {rk}", code="invalid_rule_key", target=str(rk))
+                rid, ver = str(rk).split("@", 1)
+                pairs.append((rid.strip(), ver.strip()))
+        else:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT rule_id, rule_version FROM rules").fetchall()
+            if rows:
+                pairs = sorted(((r["rule_id"], r["rule_version"]) for r in rows), key=lambda x: _rule_sort_key(*x))
+            else:
+                pairs = [("B001", "3.0"), ("B001", "3.1")] + [(f"R{i:03d}", "3.0") for i in range(1, 61)]
+
+        try:
+            report = analyze_config_impact(
+                pairs,
+                before_cfg,
+                after_config,
+                effective_config_fn=rule_config,
+                team_a_path=self.project_dir / "team_a.py",
+            )
+        except ValueError as exc:
+            raise ProductError(str(exc), code="invalid_config", target="变更影响分析") from exc
+        return {"ok": True, **report}

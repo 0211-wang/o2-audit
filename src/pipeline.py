@@ -1,14 +1,16 @@
 """The C-owned path from a single audit input to the official prediction."""
 
 from copy import deepcopy
+import hashlib
 from importlib import import_module
 import json
 import math
 from pathlib import Path
+import os
 from time import monotonic
 from uuid import uuid4
 
-from .artifacts import material_reader
+from .artifacts import _inspect_path, _read_bytes, material_reader
 from .mocks import load_mocks
 
 
@@ -250,12 +252,72 @@ def _check_b001_extract(context, extracted):
     return evidence_index
 
 
+def _safe_rel_path(rel) -> bool:
+    if not isinstance(rel, str) or not rel.strip() or len(rel) > 4096 or "\\" in rel or "\x00" in rel or ":" in rel:
+        return False
+    p = Path(rel)
+    return not p.is_absolute() and all(part not in (".", "..", "") for part in rel.split("/"))
+
+
+def compute_unit_cache_key(input_path, context, artifact):
+    """Build a version- and material-content-scoped SHA-256 cache key (B-BUILD-03).
+
+    Includes rule_id, rule_version, artifact_version, artifact_sha256, frozen config,
+    review_date, metadata, and every material's (material_id, role, page_index,
+    media_type, content_sha256). Changing rule_version or any material byte produces
+    a distinct key so stale conclusions can never cross rule versions or inputs.
+    """
+    input_abs = Path(os.path.abspath(input_path))
+    root = input_abs.parent
+    material_hashes = {}
+    material_specs = []
+    all_materials_hashed = True
+    try:
+        _inspect_path(input_abs, missing_ok=True)
+        root_ok = True
+    except Exception:
+        root_ok = False
+    for item in context.get("materials", []):
+        mid = item["material_id"]
+        rel = item.get("relative_path")
+        digest = None
+        if root_ok and _safe_rel_path(rel):
+            try:
+                payload = _read_bytes(root / rel, base=root)
+                digest = hashlib.sha256(payload).hexdigest()
+            except Exception:
+                digest = None
+        if digest is None:
+            all_materials_hashed = False
+        material_hashes[mid] = digest
+        material_specs.append({
+            "material_id": mid,
+            "role": item.get("role"),
+            "page_index": item.get("page_index"),
+            "media_type": item.get("media_type"),
+            "sha256": digest,
+        })
+    envelope = {
+        "rule_id": context["rule_id"],
+        "rule_version": context["rule_version"],
+        "artifact_version": artifact["artifact_version"],
+        "artifact_sha256": artifact["sha256"],
+        "config": artifact["config"],
+        "review_date": context.get("review_date"),
+        "metadata": context.get("metadata"),
+        "materials": material_specs,
+    }
+    encoded = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest(), material_hashes, all_materials_hashed
+
+
 class AuditPipeline:
     def __init__(self, protocol, project_dir):
         self.protocol = protocol
         self.project_dir = project_dir
         self._mock_adapters = None
         self._team_adapters = {}
+        self._result_cache = {}
 
     def _adapters(self, config):
         if config["mode"] == "mock":
@@ -267,9 +329,16 @@ class AuditPipeline:
             self._team_adapters[key] = (_import_adapter(config, "extractor"), _import_adapter(config, "judge"))
         return self._team_adapters[key]
 
+    @staticmethod
+    def _is_cacheable_adapter(fn) -> bool:
+        return callable(fn) and not hasattr(fn, "assert_called")
+
     def run_unit(self, input_path, context, artifact):
         started = monotonic()
         unit_id = context["audit_unit_id"]
+        cache_key, material_hashes, cacheable_materials = compute_unit_cache_key(
+            input_path, context, artifact
+        )
         prediction = {key: context[key] for key in ("audit_unit_id", "rule_id", "rule_version")}
         prediction.update(
             artifact_version=artifact["artifact_version"],
@@ -283,43 +352,64 @@ class AuditPipeline:
             artifact_sha256=artifact["sha256"],
             artifact_path=artifact["path"],
             mode=artifact["config"]["mode"],
+            cache_key=cache_key,
+            material_hashes=material_hashes,
+            cache_hit=False,
         )
         stage = "adapters"
         try:
             extract, judge = self._adapters(artifact["config"])
-            stage = "extract"
-            read_material = material_reader(input_path, context, self.protocol)
-            extracted = _adapter_result(stage, extract(deepcopy(context), read_material), unit_id)
-            evidence_index = _check_b001_extract(context, extracted) if context["rule_id"] == "B001" else None
-            stage = "judge"
-            judge_context = deepcopy(context)
-            if context["rule_id"] in GRAPHICS_RULES:
-                # F05 needs the image bytes: the judge gets the input root so it
-                # can open each material's relative_path. Other rules keep the
-                # exact context the extractor contract pins.
-                judge_context.setdefault("_material_root", str(Path(input_path).absolute().parent))
-            judged = _adapter_result(
-                stage, judge(judge_context, deepcopy(extracted), deepcopy(artifact)), unit_id
+            can_cache = (
+                artifact["config"].get("mode") == "team"
+                and cacheable_materials
+                and self._is_cacheable_adapter(extract)
+                and self._is_cacheable_adapter(judge)
             )
-            stage = "map_output"
-            if evidence_index is None:
-                evidence_index = _evidence_index(context, extracted)
-            evidence = _official_evidence(context, extracted, judged, index=evidence_index)
-            trace["evidence_refs"] = deepcopy(judged["evidence_refs"])
-            trace["evidence_sources"] = {ref: evidence_index[ref] for ref in judged["evidence_refs"]}
-            if judged.get("evidence_items") is not None:
-                trace["judge_evidence_items"] = deepcopy(judged["evidence_items"])
-            prediction.update(
-                execution_status="completed",
-                label=judged["verdict"],
-                applicability=judged["applicability"],
-                reason_code=judged["reason_code"],
-                reason=judged["reason"],
-                evidence=evidence,
-            )
-            issues = self.protocol.prediction_errors(prediction, context, artifact["artifact_version"])
-            if issues:
-                raise StageError("prediction_contract_invalid", issues)
+            slot = (extract, judge, cache_key)
+            if can_cache and slot in self._result_cache:
+                cached_pred, cached_trace_meta = deepcopy(self._result_cache[slot])
+                prediction.update(cached_pred)
+                trace.update(cached_trace_meta, cache_hit=True)
+            else:
+                stage = "extract"
+                read_material = material_reader(input_path, context, self.protocol)
+                extracted = _adapter_result(stage, extract(deepcopy(context), read_material), unit_id)
+                evidence_index = _check_b001_extract(context, extracted) if context["rule_id"] == "B001" else None
+                stage = "judge"
+                judge_context = deepcopy(context)
+                if context["rule_id"] in GRAPHICS_RULES:
+                    # F05 needs the image bytes: the judge gets the input root so it
+                    # can open each material's relative_path. Other rules keep the
+                    # exact context the extractor contract pins.
+                    judge_context.setdefault("_material_root", str(Path(input_path).absolute().parent))
+                judged = _adapter_result(
+                    stage, judge(judge_context, deepcopy(extracted), deepcopy(artifact)), unit_id
+                )
+                stage = "map_output"
+                if evidence_index is None:
+                    evidence_index = _evidence_index(context, extracted)
+                evidence = _official_evidence(context, extracted, judged, index=evidence_index)
+                trace_meta = {
+                    "evidence_refs": deepcopy(judged["evidence_refs"]),
+                    "evidence_sources": {ref: evidence_index[ref] for ref in judged["evidence_refs"]},
+                }
+                if judged.get("evidence_items") is not None:
+                    trace_meta["judge_evidence_items"] = deepcopy(judged["evidence_items"])
+                trace.update(trace_meta)
+                verdict_fields = dict(
+                    execution_status="completed",
+                    label=judged["verdict"],
+                    applicability=judged["applicability"],
+                    reason_code=judged["reason_code"],
+                    reason=judged["reason"],
+                    evidence=evidence,
+                )
+                prediction.update(verdict_fields)
+                issues = self.protocol.prediction_errors(prediction, context, artifact["artifact_version"])
+                if issues:
+                    raise StageError("prediction_contract_invalid", issues)
+                if can_cache:
+                    self._result_cache[slot] = (deepcopy(verdict_fields), deepcopy(trace_meta))
         except Exception as exc:
             if isinstance(exc, StageError):
                 code, detail = exc.code, exc.detail

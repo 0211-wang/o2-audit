@@ -264,6 +264,37 @@ class ProductUIAndRulesTests(_HTTPMixin, unittest.TestCase):
         ledger_csv_raw, _ = self.http_bytes(self.base_url, "/api/ledger/export?format=csv")
         ledger_csv_rows = list(csv.DictReader(io.StringIO(ledger_csv_raw.decode("utf-8"))))
         self.assertEqual(len(ledger_csv_rows), 62)
+        off_csv_raw, _ = self.http_bytes(self.base_url, "/api/ledger/export?format=official_csv")
+        off_reader = csv.DictReader(io.StringIO(off_csv_raw.decode("utf-8")))
+        self.assertEqual(
+            off_reader.fieldnames,
+            [
+                "rule_id", "rule_version", "build_status", "artifact_version", "artifact_sha256",
+                "trace_path", "shared_capabilities", "build_seconds", "manual_edit_count",
+                "accuracy", "machine_review_rate",
+            ],
+        )
+        self.assertEqual(len(list(off_reader)), 60)
+
+        # Impact analysis endpoint (A-INCR-02 / B-BUILD-04)
+        impact = self.http_json(
+            self.base_url,
+            "/api/builds/impact",
+            method="POST",
+            body={
+                "before_config": {
+                    "mode": "team", "extractor": "src.evidence.ocr_full:extract", "judge": "team_a:judge",
+                    "rules": {"B001": {"thresholds_mm": {"3.0": 100, "3.1": 80}}},
+                },
+                "after_config": {
+                    "mode": "team", "extractor": "src.evidence.ocr_full:extract", "judge": "team_a:judge",
+                    "rules": {"B001": {"thresholds_mm": {"3.0": 100, "3.1": 75}}},
+                },
+                "rule_keys": ["B001@3.0", "B001@3.1", "R014@3.0"],
+            },
+        )
+        self.assertEqual([r["rule_key"] for r in impact["affected_rules"]], ["B001@3.1"])
+        self.assertEqual(impact["reused_count"], 2)
 
         # P-TASK-07: material bytes served cleanly, unknown ID blocked
         img_bytes, mime = self.http_bytes(self.base_url, detail["evidence"][0]["image_url"])

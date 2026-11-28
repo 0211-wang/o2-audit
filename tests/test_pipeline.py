@@ -332,6 +332,98 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(prediction["evidence"][0]["bbox"], [0.2, 0.2, 0.5, 0.5])
         self.assertEqual(trace["judge_evidence_items"], prediction["evidence"])
 
+    def test_cache_key_binds_rule_version_and_material_bytes(self):
+        """B-BUILD-03: cache key includes rule_version, artifact_sha256, and material SHA-256."""
+        from src.artifacts import load_artifacts
+        from src.pipeline import AuditPipeline
+        from src.protocol import Protocol
+
+        (self.workspace / "cache_probe_adapters.py").write_text(
+            textwrap.dedent(
+                """
+                CALLS = []
+                def extract(context, read_material):
+                    m = context["materials"][0]
+                    raw = read_material(m["material_id"])
+                    CALLS.append((context["audit_unit_id"], context["rule_version"], len(raw)))
+                    return dict(
+                        schema_version="team-0.2", unit_id=context["audit_unit_id"],
+                        execution_status="completed", facts=[], objects=[], relations=[],
+                        missing_materials=[], conflicts=[], warnings=[],
+                        evidence=[dict(
+                            evidence_id="ev1", material_id=m["material_id"],
+                            source="package_image", location="正面", page=m["page_index"],
+                            evidence_text="型号：EDU-753", bbox=[0.1, 0.1, 0.5, 0.3], confidence=0.95,
+                        )],
+                    )
+                def judge(context, b_result, artifact):
+                    threshold = artifact["config"]["rules"]["B001"]["thresholds_mm"][context["rule_version"]]
+                    verdict = "pass" if threshold >= 100 else "reject"
+                    return dict(
+                        schema_version="team-0.2", unit_id=context["audit_unit_id"],
+                        execution_status="completed", verdict=verdict, applicability="applicable",
+                        reason_code="threshold_check", reason=f"阈值 {threshold}mm",
+                        evidence_refs=["ev1"], hit_rules=[], rule_results=[],
+                    )
+                """
+            ),
+            encoding="utf-8",
+        )
+        write_jsonl(
+            self.rules_path,
+            [
+                {"rule_id": "B001", "version": "3.0", "rule_text": "B001 3.0 threshold 100mm."},
+                {"rule_id": "B001", "version": "3.1", "rule_text": "B001 3.1 threshold 80mm."},
+            ],
+        )
+        self.config_path.write_text(
+            json.dumps({
+                "mode": "team",
+                "extractor": "cache_probe_adapters:extract",
+                "judge": "cache_probe_adapters:judge",
+                "rules": {"B001": {"thresholds_mm": {"3.0": 100, "3.1": 80}}},
+            }),
+            encoding="utf-8",
+        )
+        self.build()
+
+        old_sys_path = list(sys.path)
+        sys.path.insert(0, str(self.workspace))
+        try:
+            import importlib
+            probe = importlib.import_module("cache_probe_adapters")
+            protocol = Protocol(self.official_dir)
+            artifacts = load_artifacts(self.artifacts, protocol)
+            pipeline = AuditPipeline(protocol, PROJECT)
+
+            base_ctx = dict(self.r014_cases[0]["context"], rule_id="B001", rule_version="3.0")
+            pred_30_a, trace_30_a = pipeline.run_unit(self.input_path, dict(base_ctx, audit_unit_id="u_30_a"), artifacts[("B001", "3.0")])
+            pred_30_b, trace_30_b = pipeline.run_unit(self.input_path, dict(base_ctx, audit_unit_id="u_30_b"), artifacts[("B001", "3.0")])
+            self.assertFalse(trace_30_a["cache_hit"])
+            self.assertTrue(trace_30_b["cache_hit"])
+            self.assertEqual(trace_30_a["cache_key"], trace_30_b["cache_key"])
+            self.assertEqual(len(probe.CALLS), 1)
+
+            # Different rule_version (3.1) on the exact same image MUST NOT reuse 3.0's cached pass!
+            ctx_31 = dict(base_ctx, audit_unit_id="u_31", rule_version="3.1")
+            pred_31, trace_31 = pipeline.run_unit(self.input_path, ctx_31, artifacts[("B001", "3.1")])
+            self.assertFalse(trace_31["cache_hit"])
+            self.assertNotEqual(trace_31["cache_key"], trace_30_a["cache_key"])
+            self.assertEqual(pred_30_a["label"], "pass")
+            self.assertEqual(pred_31["label"], "reject")
+            self.assertEqual(len(probe.CALLS), 2)
+
+            # Mutating material image bytes on 3.0 MUST change cache_key and invalidate cache!
+            mat_rel = base_ctx["materials"][0]["relative_path"]
+            mat_file = self.workspace / mat_rel
+            mat_file.write_bytes(mat_file.read_bytes() + b"\x00")
+            _, trace_30_mutated = pipeline.run_unit(self.input_path, dict(base_ctx, audit_unit_id="u_30_c"), artifacts[("B001", "3.0")])
+            self.assertFalse(trace_30_mutated["cache_hit"])
+            self.assertNotEqual(trace_30_mutated["cache_key"], trace_30_a["cache_key"])
+            self.assertEqual(len(probe.CALLS), 3)
+        finally:
+            sys.path[:] = old_sys_path
+
 
 if __name__ == "__main__":
     unittest.main()
