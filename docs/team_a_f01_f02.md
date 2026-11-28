@@ -87,8 +87,10 @@ observed → pass，absent → reject `tag_detached`，unknown → ambiguous。
 ### R005 遮挡补图
 对 package/tag/product 材料逐份读取 `target_field`（默认“型号”），有 unreadable 的记为遮挡；
 没有任何遮挡 → `no_occlusion` pass；有遮挡但没有可读目标字段的补图 → `supplement_missing` reject。
-对每份遮挡图用 `材料编号`/`批次号`/`序列号` 找同一张标签的关联值：补图与遮挡图关联值相交 →
-`supplement_verified`；关联值明确不同 → `supplement_mismatch`；关联值不可读 → ambiguous。
+对每份遮挡图用 `材料编号`/`批次号`/`序列号` 找同一张标签的关联值：补图与遮挡图任一关联字段相交 →
+`supplement_verified`；**材料编号两侧都可读且不相交 → 明确属于其他标签，`supplement_mismatch`**；
+其余关联字段都不可读、无法比较 → ambiguous。判定顺序：相交 pass 最先，编号明确不同 reject 次之，
+完全不可比才 ambiguous（公开例「补图明确属于其他标签」即按此判 reject）。
 
 ### R006 证据来源
 只有 observed 的 `batch_number`/`serial_number` 才需要核验；都没有 → not_applicable。

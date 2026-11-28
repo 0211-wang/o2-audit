@@ -23,8 +23,8 @@ B001_RELATION_ENDPOINTS = {
     "label_on_carrier": ("label", ("package", "tag")),
     "tag_attached_to_package": ("tag", ("package",)),
 }
-GRAPHICS_RULES = ("R025", "R026", "R027", "R028", "R029", "R030")
-"""F05 rules the judge answers from the pixels of the package photo."""
+GRAPHICS_RULES = ("R021", "R025", "R026", "R027", "R028", "R029", "R030", "R050")
+"""Rules the judge answers from the pixels of the material photo (F05 + R021 标签边界 + R050 矩阵黑点)."""
 
 
 class StageError(ValueError):

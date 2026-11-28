@@ -38,6 +38,10 @@
       {
         "fact": "same_label",
         "reading": "型号与材料编号是否在同一张标签上。"
+      },
+      {
+        "fact": "square_ring",
+        "reading": "该规则读取的抽取器事实键：square_ring。"
       }
     ],
     "evidence_requirements": [

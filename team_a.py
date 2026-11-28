@@ -1271,15 +1271,19 @@ def _number(value):
 
 
 _SPLIT_FIELDS = re.compile(r"[；;]")
+_CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _split_field_segments(text):
     """Split one OCR text blob into ``字段：值`` segments.
 
     B sometimes joins several field lines into a single ``evidence_text`` with
-    ``；``.  Only a following piece that itself looks like a new field line
-    starts a new segment, so a value that legitimately contains a semicolon is
-    not truncated.
+    ``；``.  A following piece starts a new segment when it looks like a new
+    field line, is a bare ``{MASK}``, or carries CJK text (B emits label-less
+    lines such as ``档案244135`` / ``运输记录116015`` / ``练习资料·…`` that
+    must not be glued onto the previous field value).  A piece without CJK
+    stays glued, so a value that legitimately continues across a semicolon
+    (``覆盖型号：EDU-753；EDU-268``) is not truncated.
     """
     segments = []
     for part in _SPLIT_FIELDS.split(text):
@@ -1288,7 +1292,7 @@ def _split_field_segments(text):
             continue
         # A bare ``{MASK}`` stands for a whole unreadable field line, so it is a
         # segment of its own even though it carries no ``字段：`` prefix.
-        if segments and _FIELD_LINE.match(part) is None and not _is_bare_mask(part):
+        if segments and _FIELD_LINE.match(part) is None and not _is_bare_mask(part) and not _CJK.search(part):
             segments[-1] = segments[-1] + "；" + part
         else:
             segments.append(part)
@@ -1791,9 +1795,9 @@ def _r041_text_sides(context, evidence_index):
     """Read 标称重量 lines and assign each to the declared front/back face.
 
     B joins several field lines into one ``evidence_text`` with ``；``, so the
-    lines are split first.  Duplicates on the same side with the same value are
-    collapsed (their evidence is kept); two different values on one side are a
-    conflict rather than an arbitrary pick.
+    lines are split first.  The whole-page line repeats the same weight with
+    trailing sibling fields glued on (``标称重量：750g；运输记录…``), so values
+    are compared by their parsed gram amount, not by the raw string.
     """
     readings = {"front": [], "back": []}
     unreadable = {"front": False, "back": False}
@@ -1810,19 +1814,24 @@ def _r041_text_sides(context, evidence_index):
         if _is_unreadable(value):
             unreadable[face] = True
             continue
-        readings[face].append((normalize_text(value), evidence_id))
+        status, amount, unit = _measure(value, _WEIGHT_UNITS)
+        if status == "ok" and amount > 0:
+            grams = amount * 1000 if unit == "kg" else amount
+            readings[face].append((round(grams, 6), f"{grams:g}g", evidence_id))
+        else:
+            readings[face].append((None, normalize_text(value), evidence_id))
 
     sides = {}
     conflict = False
     for face in ("front", "back"):
         entries = readings[face]
-        values = {value for value, _ in entries}
-        if len(values) > 1:
+        keys = {entry[0] for entry in entries}
+        if len(keys) > 1:
             conflict = True
-        elif values:
+        elif entries:
             sides[face] = {
-                "value": values.pop(),
-                "refs": sorted({evidence_id for _, evidence_id in entries}),
+                "value": entries[0][1],
+                "refs": sorted({entry[2] for entry in entries}),
             }
     return {"sides": sides, "unreadable": unreadable, "conflict": conflict}
 
@@ -2352,22 +2361,30 @@ def _judge_r005(context, view, evidence_index, artifact):
     uncertain = False
     for material_id in occluded:
         own = set()
+        own_number = set()
         for link_keys, link_labels in _R005_LINKAGE:
             reading = _read_material_field(
                 view, evidence_index, material_id, link_keys, link_labels,
             )
-            own |= set(reading["values"])
+            values = set(reading["values"])
+            own |= values
+            if "material_number" in link_keys:
+                own_number |= values
         if not own:
             uncertain = True
             continue
         for material_id_supplement in supplements:
             other = set()
+            other_number = set()
             unreadable_link = False
             for link_keys, link_labels in _R005_LINKAGE:
                 reading = _read_material_field(
                     view, evidence_index, material_id_supplement, link_keys, link_labels,
                 )
-                other |= set(reading["values"])
+                values = set(reading["values"])
+                other |= values
+                if "material_number" in link_keys:
+                    other_number |= values
                 if reading["status"] == FACT_UNREADABLE:
                     unreadable_link = True
             if own & other:
@@ -2378,6 +2395,17 @@ def _judge_r005(context, view, evidence_index, artifact):
                     "pass", "applicable", "supplement_verified",
                     "补图与遮挡视图的关联字段一致（{}），可确认是同一字段的补充视图。".format(
                         "、".join(sorted(own & other))
+                    ),
+                    refs,
+                )
+            if own_number and other_number and not (own_number & other_number):
+                refs = sorted(set(
+                    occluded_refs + _material_refs(evidence_index, [material_id_supplement])
+                ))
+                return _decision(
+                    "reject", "applicable", "supplement_mismatch",
+                    "补图的材料编号（{}）与遮挡视图（{}）不一致，明确属于其他标签。".format(
+                        "、".join(sorted(other_number)), "、".join(sorted(own_number))
                     ),
                     refs,
                 )
@@ -3598,14 +3626,170 @@ def _component_pair_facts(view, evidence_index):
     return pairs, hatched, sorted(set(refs)), True
 
 
+_ARROW_PAIR = re.compile(
+    r"(?<![\w])(?P<component>[A-Za-z][A-Za-z0-9_]{0,7})\s*"
+    r"(?:→|->)\s*(?P<model>.*?)(?=[；;，,]|$)"
+)
+_GRID_SIGNAL = re.compile(r"网格|黑点")
+
+
+def _r050_certificate_refs(context, evidence_index):
+    materials = {item["material_id"] for item in _certificate_materials(context)}
+    return sorted(
+        evidence_id for evidence_id, item in evidence_index.items()
+        if item.get("material_id") in materials
+    )
+
+
+def _r050_raw_text(context, evidence_index):
+    """证明页整页原文（未切段），供箭头配对与网格标签顺序解析。"""
+    materials = {item["material_id"] for item in _certificate_materials(context)}
+    texts = []
+    for evidence_id, item in sorted(evidence_index.items()):
+        if item.get("material_id") in materials:
+            text = item.get("evidence_text") or ""
+            if text:
+                texts.append(text)
+    return "；".join(texts)
+
+
+def _r050_arrow_pairs(context, evidence_index):
+    """从证明页原文恢复 `a →EDU-753` 式配对；无箭头信号返回 None。
+
+    空型号（`b→`）记为不可读——组件在但配对读不出，判 ambiguous 而不是
+    缺失；完全没有该组件的行才是缺失（reject）。
+    """
+    text = _r050_raw_text(context, evidence_index)
+    pairs = {}
+    unreadable = set()
+    for match in _ARROW_PAIR.finditer(text):
+        component = match.group("component")
+        model = (match.group("model") or "").strip()
+        if not component:
+            continue
+        if not model or _is_unreadable(model):
+            unreadable.add(component)
+            continue
+        pairs[component] = model
+    if not pairs and not unreadable:
+        return None
+    return pairs, unreadable, _r050_certificate_refs(context, evidence_index)
+
+
+def _r050_images(context):
+    """R050 看图：本单元所有带相对路径的材料图（证明页矩阵）。"""
+    root = _f05_root(context)
+    if root is None or team_a_graphics is None:
+        return []
+    images = []
+    for material in context.get("materials") or []:
+        if not isinstance(material, dict):
+            continue
+        relative = material.get("relative_path")
+        if not isinstance(relative, str) or not relative:
+            continue
+        result = team_a_graphics.analyze(os.path.join(root, relative))
+        if result is None:
+            continue
+        images.append({
+            "material_id": material.get("material_id"),
+            "page_index": material.get("page_index"),
+            "path": os.path.join(root, relative),
+            "analysis": result,
+        })
+    return images
+
+
+def _r050_grid_decode(context, evidence_index, declared):
+    """矩阵式组件表：黑点位置 × 行列标签顺序 → 配对。
+
+    标签顺序取整页原文的出现顺序（列=型号自左向右、行=组件自上而下，
+    与公开集 OCR 实测一致）；格子中心按竖线等分推导；黑点落在哪格就是
+    哪条配对。斜纹格（墨迹覆盖率 >= 4%，空白格约 1.5%）记为不可读。
+    返回 `(pairs, hatched_cells, refs)`；不是矩阵或几何不可用时返回 None。
+    """
+    text = _r050_raw_text(context, evidence_index)
+    if not text or _GRID_SIGNAL.search(text) is None:
+        return None
+
+    def order_of(tokens):
+        hits = []
+        for token in tokens:
+            index = text.find(token)
+            if index >= 0:
+                hits.append((index, token))
+        hits.sort()
+        return [token for _index, token in hits]
+
+    models_order = order_of([model for _component, model in declared if model])
+    comps_order = order_of([component for component, _model in declared if component])
+    if len(models_order) < 2 or len(comps_order) < 2:
+        return None
+    images = _r050_images(context)
+    if not images:
+        return None
+    analysis = images[0]["analysis"]
+    vlines = [
+        mark for mark in analysis.get("marks") or []
+        if mark["kind"] == "glyph" and mark["box"][0] <= 2 and mark["box"][1] >= 100
+    ]
+    if len(vlines) < 2:
+        return None
+    xs = sorted(mark["bbox"][0] for mark in vlines)
+    y_top = min(mark["bbox"][1] for mark in vlines)
+    y_bot = max(mark["bbox"][3] for mark in vlines)
+    left = xs[0]
+    col_width = xs[1] - xs[0]
+    if col_width <= 0:
+        return None
+    n_cols = len(models_order)
+    n_rows = len(comps_order)
+    col_centers = [left + (k + 0.5) * col_width for k in range(n_cols)]
+    row_centers = [y_top + (k + 0.5) * (y_bot - y_top) / n_rows for k in range(n_rows)]
+    dots = [
+        mark for mark in analysis.get("marks") or []
+        if mark["kind"] == "solid" and mark["area"] >= 100
+    ]
+    if not dots:
+        return None
+    pairs = {}
+    used = set()
+    for dot in dots:
+        cx = (dot["bbox"][0] + dot["bbox"][2]) / 2.0
+        cy = (dot["bbox"][1] + dot["bbox"][3]) / 2.0
+        col = min(range(n_cols), key=lambda k: abs(cx - col_centers[k]))
+        row = min(range(n_rows), key=lambda k: abs(cy - row_centers[k]))
+        if (row, col) in used:
+            return None  # 一格两点，几何不可靠，退回证据不足
+        used.add((row, col))
+        pairs[comps_order[row]] = models_order[col]
+    hatched = []
+    comp_index = {component: k for k, component in enumerate(comps_order)}
+    model_index = {model: k for k, model in enumerate(models_order)}
+    for component, model in declared:
+        row = comp_index.get(component)
+        col = model_index.get(model)
+        if row is None or col is None or (row, col) in used:
+            continue
+        x0 = left + col * col_width
+        y0 = y_top + row * (y_bot - y_top) / n_rows
+        fraction = team_a_graphics.ink_fraction(
+            images[0]["path"], x0, y0, x0 + col_width, y0 + (y_bot - y_top) / n_rows,
+        )
+        if fraction is not None and fraction >= 0.04:
+            hatched.append((component, model))
+    return pairs, hatched, _r050_certificate_refs(context, evidence_index)
+
+
 def _judge_r050(context, view, evidence_index, artifact):
     """R050：证明组件表的 component_id 与型号配对须与申报清单逐项一致。
 
-    优先消费 B 的 `component_model_pair` 事实（矩阵每格一条：observed 值
-    `组件ID=型号`，斜纹格 unreadable + value=null），没有该 key 时才退回
-    `_component_pairs` 的行文本解析。判定顺序按 B 的口径：任何已知错配
-    （黑点配对不在申报清单、或申报配对所在格确认空白）→ reject；全对且
-    无斜纹 → pass；无已知错配但存在斜纹格（可能藏错配）→ ambiguous。
+    三级消费：①B 的 `component_model_pair` 类型化事实（矩阵每格一条）；
+    ②证明页原文的 `a →EDU-753` 箭头配对（列表式组件表，`b→` 空型号算
+    不可读）；③矩阵黑点视觉解码（行=组件、列=型号，标签顺序取整页原文
+    出现顺序，黑点落格即配对，斜纹格算不可读）。判定顺序按 B 的口径：
+    任何已知错配 → reject；全对且无可疑格 → pass；无已知错配但存在不可
+    读格（可能藏错配）→ ambiguous；申报配对所在格确认空白 → reject。
     """
     declared = _declared_components(context)
     if not declared:
@@ -3615,15 +3799,25 @@ def _judge_r050(context, view, evidence_index, artifact):
         )
     pairs, hatched, refs, has_signal = _component_pair_facts(view, evidence_index)
     if not has_signal:
-        pairs, unreadable, refs = _component_pairs(context, evidence_index)
-        if not pairs and not unreadable:
-            return _decision(
-                "ambiguous", "applicable", "component_pairing_unknown",
-                "证明文件里只看到组件号与型号标签，没有可判读的组件—型号配对，"
-                "按证据不足处理（矩阵式组件表需要把黑点/单元格位置一并输出）。", refs,
-            )
-        if unreadable:
-            hatched = [None]
+        arrow = _r050_arrow_pairs(context, evidence_index)
+        grid = None if arrow is not None else _r050_grid_decode(context, evidence_index, declared)
+        if arrow is not None:
+            pairs, unreadable, refs = arrow
+            if unreadable:
+                hatched = [None]
+        elif grid is not None:
+            pairs, hatched_cells, refs = grid
+            hatched = hatched_cells
+        else:
+            pairs, unreadable, refs = _component_pairs(context, evidence_index)
+            if not pairs and not unreadable:
+                return _decision(
+                    "ambiguous", "applicable", "component_pairing_unknown",
+                    "证明文件里只看到组件号与型号标签，没有可判读的组件—型号配对，"
+                    "按证据不足处理（矩阵式组件表需要把黑点/单元格位置一并输出）。", refs,
+                )
+            if unreadable:
+                hatched = [None]
 
     declared_map = {component: model for component, model in declared}
     mismatched = []
@@ -4947,6 +5141,62 @@ def _judge_r020(context, view, evidence_index, artifact):
     )
 
 
+def _r021_label_borders(context, view, evidence_index, model, number):
+    """视觉判定两个字段是否落在同一张闭合矩形边框的标签里。
+
+    True = 同一标签边框；False = 各自独立边框；None = 无法用视觉判定（无图/无 bbox/无框）。
+    """
+    if team_a_graphics is None or _f05_root(context) is None:
+        return None
+    model_boxes = [
+        box for box in (_bbox_of(evidence_index, ref) for ref in model["refs"])
+        if box is not None
+    ]
+    number_boxes = [
+        box for box in (_bbox_of(evidence_index, ref) for ref in number["refs"])
+        if box is not None
+    ]
+    if not model_boxes or not number_boxes:
+        return None
+    model_box = (
+        min(box[0] for box in model_boxes), min(box[1] for box in model_boxes),
+        max(box[2] for box in model_boxes), max(box[3] for box in model_boxes),
+    )
+    number_box = (
+        min(box[0] for box in number_boxes), min(box[1] for box in number_boxes),
+        max(box[2] for box in number_boxes), max(box[3] for box in number_boxes),
+    )
+
+    def _inside(field_box, rect):
+        fx0, fy0, fx1, fy1 = field_box
+        rx0, ry0, rx1, ry1 = rect
+        tolerance = 0.01
+        return (
+            fx0 >= rx0 - tolerance and fy0 >= ry0 - tolerance
+            and fx1 <= rx1 + tolerance and fy1 <= ry1 + tolerance
+        )
+
+    for image in _f05_images(context):
+        analysis = image["analysis"]
+        width, height = analysis["width"], analysis["height"]
+        rects = []
+        for mark in team_a_graphics.marks_of(analysis, "square_ring"):
+            if min(mark["box"]) < 20:
+                continue
+            # 整页外框（宽或高接近整页）不是字段标签框。
+            if mark["box"][0] >= width * 0.9 or mark["box"][1] >= height * 0.9:
+                continue
+            rects.append(mark["bbox"])
+        model_rects = [rect for rect in rects if _inside(model_box, rect)]
+        number_rects = [rect for rect in rects if _inside(number_box, rect)]
+        if not model_rects or not number_rects:
+            continue
+        if any(rect in number_rects for rect in model_rects):
+            return True
+        return False
+    return None
+
+
 def _judge_r021(context, view, evidence_index, artifact):
     """R021：“型号”和“材料编号”须位于同一张具有可辨认边界的标签中。"""
     model = _field(view, evidence_index, ("model", "main_model"), _MAIN_MODEL_LABELS)
@@ -4963,14 +5213,30 @@ def _judge_r021(context, view, evidence_index, artifact):
             "没有同时读到型号与材料编号，无法确认它们是否在同一张标签。", refs,
         )
     if model["status"] != FACT_OBSERVED:
+        if _same_label_signal(view) is True:
+            return _decision(
+                "reject", "applicable", "model_missing",
+                "标签完整可读但缺少型号：标签须同时承载两个字段。", refs,
+            )
         return _decision(
-            "reject", "applicable", "model_missing",
-            "读到材料编号但没有型号：标签须同时承载两个字段。", refs,
+            "ambiguous", "applicable", "same_label_unknown",
+            "没有读到型号，且无法确认标签结构，无法判断两个字段是否在同一张标签。", refs,
         )
     if number["status"] != FACT_OBSERVED:
         return _decision(
             "reject", "applicable", "material_number_missing",
             "读到型号但没有材料编号：完整标签缺少材料编号，不满足“两个字段在同一标签”。", refs,
+        )
+    borders = _r021_label_borders(context, view, evidence_index, model, number)
+    if borders is True:
+        return _decision(
+            "pass", "applicable", "same_label_confirmed",
+            "型号与材料编号位于同一张具有可辨认边界的标签中（视觉核验边框）。", refs,
+        )
+    if borders is False:
+        return _decision(
+            "reject", "applicable", "fields_on_separate_labels",
+            "型号与材料编号各自有独立边界，分属不同标签。", refs,
         )
     signal = _same_label_signal(view)
     if signal is True:
