@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 from runpy import run_path
 import sys
 import tempfile
@@ -14,6 +15,8 @@ import tempfile
 
 PROJECT = Path(__file__).resolve().parents[1]
 OFFICIAL_HASH_VECTOR = "bcb026addbbf331ea2a1773165296633951bf79d37f3ee90da16324668765f8c"
+REQUIRED_ADAPTER_SLOTS = ("extractor", "judge", "annotator", "iteration_decider")
+_ADAPTER_RE = re.compile(r"[\w.]+:\w+")
 
 
 def _module_available(name: str) -> bool:
@@ -23,7 +26,12 @@ def _module_available(name: str) -> bool:
         return False
 
 
-def check_environment(*, require_ocr: bool = False, require_core: bool = True) -> dict:
+def check_environment(
+    *,
+    require_ocr: bool = False,
+    require_core: bool = True,
+    config_path: Path | None = None,
+) -> dict:
     if str(PROJECT) not in sys.path:
         sys.path.insert(0, str(PROJECT))
 
@@ -48,15 +56,22 @@ def check_environment(*, require_ocr: bool = False, require_core: bool = True) -
     if not bundled_hash_ok:
         errors.append("bundled_protocol_hash_mismatch")
 
-    # 2. Config & adapter readiness
-    config_path = PROJECT / "config" / "team.json"
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    # 2. Config & adapter readiness (all 4 slots required in config/team.json)
+    cfg_file = config_path if config_path is not None else (PROJECT / "config" / "team.json")
+    config = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
     adapter_slots = {
         slot: config.get(slot)
-        for slot in ("extractor", "judge", "annotator", "iteration_decider")
+        for slot in REQUIRED_ADAPTER_SLOTS
     }
-    if not adapter_slots["iteration_decider"]:
-        warnings.append("config/team.json has no iteration_decider configured (iterate defaults to defer/no_change)")
+    missing_or_bad = [
+        slot
+        for slot, val in adapter_slots.items()
+        if not isinstance(val, str) or _ADAPTER_RE.fullmatch(val) is None
+    ]
+    if missing_or_bad:
+        errors.append(
+            f"incomplete_team_config: missing or invalid adapter slot(s) in {cfg_file.name}: {', '.join(missing_or_bad)}"
+        )
 
     # 3. Rule engine & SOP coverage
     handler_count = 0

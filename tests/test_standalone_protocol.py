@@ -228,6 +228,80 @@ class StandaloneProtocolTests(unittest.TestCase):
         self.assertTrue(report["rules"]["all_61_handlers"])
         self.assertEqual(report["rules"]["handler_count"], 61)
         self.assertEqual(report["rules"]["sop_files"], 62)
+        for slot in ("extractor", "judge", "annotator", "iteration_decider"):
+            self.assertTrue(report["config_adapters"][slot])
+
+    def test_check_env_rejects_incomplete_team_config(self):
+        from tools.check_env import check_environment
+
+        incomplete = self.root / "incomplete_team.json"
+        incomplete.write_text(
+            json.dumps(
+                {
+                    "mode": "team",
+                    "extractor": "src.evidence.ocr_full:extract",
+                    "judge": "team_a:judge",
+                    "annotator": "src.evidence.annotate_extractor:annotate",
+                }
+            ),
+            encoding="utf-8",
+        )
+        report = check_environment(require_ocr=False, config_path=incomplete)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("incomplete_team_config" in err for err in report["errors"]), report)
+
+    def test_trailing_official_dir_flag_accepted_on_subcommands(self):
+        bundled = PROJECT / "src" / "official_protocol"
+        cases = json.loads((FIXTURES / "cases.json").read_text(encoding="utf-8"))
+        task = cases[0]["context"]
+        shutil.copytree(FIXTURES / "assets", self.root / "assets")
+        inputs_path = self.root / "inputs.jsonl"
+        inputs_path.write_text(json.dumps(task, ensure_ascii=False) + "\n", encoding="utf-8")
+        rules_path = self.root / "rules.jsonl"
+        rules_path.write_text(
+            json.dumps({"rule_id": "R014", "version": "3.0", "rule_text": "Synthetic R014."}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        config_path = self.root / "mock_config.json"
+        config_path.write_text(json.dumps({"mode": "mock"}), encoding="utf-8")
+        artifacts_dir = self.root / "trailing_artifacts"
+        predictions_path = self.root / "trailing_predictions.jsonl"
+        build_run = self.run_cli(
+            "build",
+            "--rules",
+            str(rules_path),
+            "--config",
+            str(config_path),
+            "--out",
+            str(artifacts_dir),
+            "--official-dir",
+            str(bundled),
+        )
+        self.assertEqual(build_run.returncode, 0, build_run.stderr)
+        infer_run = self.run_cli(
+            "infer",
+            "--input",
+            str(inputs_path),
+            "--artifacts",
+            str(artifacts_dir),
+            "--out",
+            str(predictions_path),
+            "--official-dir",
+            str(bundled),
+        )
+        self.assertEqual(infer_run.returncode, 0, infer_run.stderr)
+        self.assertTrue(predictions_path.is_file())
+
+    def test_product_store_connect_closes_sqlite_handle(self):
+        import sqlite3
+        from src.product.store import ProductStore
+
+        store = ProductStore(self.root / "ws_close_check")
+        with store._connect() as conn:
+            row = conn.execute("SELECT 1").fetchone()
+            self.assertEqual(row[0], 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
 
 
 if __name__ == "__main__":
