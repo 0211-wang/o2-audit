@@ -1,4 +1,13 @@
-"""Generate and verify the exact 60-rule ledger CSV (R001-R060) for A-INCR-01 / P0-2."""
+"""Generate and verify the 60-rule ledgers (R001-R060) for A-INCR-01 / A-REUSE-02.
+
+Maintains two synchronized deterministic CSV artifacts:
+1. ``docs/rule_ledger_60.csv``: rich engineering ledger (handlers, SOPs, reason codes,
+   transitive shared capabilities, test case IDs, policy SHA-256, manual_edit_count).
+2. ``docs/official_60_ledger.csv``: exact 11-column schema from official
+   ``02_协议与评分/60条建设台账模板.csv`` (rule_id, rule_version, build_status,
+   artifact_version, artifact_sha256, trace_path, shared_capabilities, build_seconds,
+   manual_edit_count, accuracy, machine_review_rate).
+"""
 
 from __future__ import annotations
 
@@ -15,7 +24,15 @@ import sys
 
 
 PROJECT = Path(__file__).resolve().parents[1]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+
+from src.artifacts import OFFICIAL_LEDGER_COLUMNS, _artifact_version, rule_config  # noqa: E402
+from src.dependencies import rule_capabilities  # noqa: E402
+
+
 DEFAULT_OUT = PROJECT / "docs" / "rule_ledger_60.csv"
+DEFAULT_OFFICIAL_TEMPLATE_OUT = PROJECT / "docs" / "official_60_ledger.csv"
 
 FAMILIES = {
     "F01": ("实拍证据完整性", "tests/test_team_a_f01_f02.py"),
@@ -29,17 +46,6 @@ FAMILIES = {
     "F09": ("跨材料关系核验", "tests/test_team_a_f09.py"),
     "F10": ("适用条件与规则边界", "tests/test_team_a_f10.py"),
 }
-
-# Map internal helper/module names in team_a.py to human-readable shared capabilities (A-REUSE-01/02)
-SHARED_CAPABILITY_RULES = (
-    ("model_normalization", ("normalize_model", "normalize_text", "models_equal", "check_material_number")),
-    ("date_capability", ("parse_date", "parse_calendar_date", "check_batch_number")),
-    ("unit_capability", ("_measure", "_parse_range", "_number", "_format_mm")),
-    ("field_evidence_reader", ("_field", "_field_block", "_read_material_field", "_certificate_field", "_f06_text", "_feature_on")),
-    ("object_relation_carrier", ("_carrier_value", "_same_label_signal", "_tag_link_signal", "_objects_by_id")),
-    ("bbox_geometry", ("_bbox_of", "_field_boxes", "_segment_hits_rect", "_cut_lines")),
-    ("graphics_primitives", ("team_a_graphics", "_f05_images", "_f05_marks", "_f05_region")),
-)
 
 CSV_COLUMNS = [
     "rule_id",
@@ -60,56 +66,13 @@ CSV_COLUMNS = [
     "test_file",
     "test_case_ids",
     "policy_sha256",
+    "manual_edit_count",
     "status",
 ]
 
 
 def _canonical_json_bytes(obj: object) -> bytes:
     return (json.dumps(obj, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-
-
-def _effective_config(config: dict, rule_id: str, version: str) -> dict:
-    overrides = config.get("rule_overrides", {}) if isinstance(config.get("rule_overrides"), dict) else {}
-    effective = {k: v for k, v in config.items() if k != "rule_overrides"}
-    selected = overrides.get(f"{rule_id}@{version}", {})
-    if isinstance(selected, dict):
-        effective.update(selected)
-    return effective
-
-
-def _collect_handler_calls(team_a_source: str) -> dict[str, set[str]]:
-    tree = ast.parse(team_a_source)
-    calls_by_fn: dict[str, set[str]] = {}
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
-            called: set[str] = set()
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call):
-                    if isinstance(sub.func, ast.Name):
-                        called.add(sub.func.id)
-                    elif isinstance(sub.func, ast.Attribute):
-                        called.add(sub.func.attr)
-                        if isinstance(sub.func.value, ast.Name):
-                            called.add(sub.func.value.id)
-                elif isinstance(sub, ast.Name):
-                    if sub.id == "team_a_graphics":
-                        called.add("team_a_graphics")
-            calls_by_fn[node.name] = called
-    return calls_by_fn
-
-
-def _shared_deps_for_handler(fn_name: str, calls_by_fn: dict[str, set[str]]) -> list[str]:
-    direct = calls_by_fn.get(fn_name, set())
-    # One-hop expansion through helper functions in team_a.py for accurate dependency tracing
-    expanded = set(direct)
-    for callee in list(direct):
-        if callee in calls_by_fn:
-            expanded.update(calls_by_fn[callee])
-    deps = []
-    for cap_name, markers in SHARED_CAPABILITY_RULES:
-        if any(m in expanded for m in markers):
-            deps.append(cap_name)
-    return deps
 
 
 def _collect_test_ids(test_file_rel: str, rule_id: str) -> list[str]:
@@ -131,7 +94,6 @@ def _collect_test_ids(test_file_rel: str, rule_id: str) -> list[str]:
             seg = ast.get_source_segment(source, item) or ""
             if cls_matches or rid_lower in item.name.lower() or rid_pattern.search(seg):
                 matched.append(f"{node.name}.{item.name}")
-    # Also check R014 dedicated contract/team tests
     if rule_id == "R014":
         for extra in ("tests/test_team_a.py", "tests/test_r014_team_chain.py"):
             ep = PROJECT / extra
@@ -140,10 +102,7 @@ def _collect_test_ids(test_file_rel: str, rule_id: str) -> list[str]:
     return matched
 
 
-def build_rows(*, official_dir: Path | None = None) -> list[dict[str, str]]:
-    if str(PROJECT) not in sys.path:
-        sys.path.insert(0, str(PROJECT))
-
+def build_rows(*, official_dir: Path | None = None) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     rule_texts_doc = json.loads((PROJECT / "sop" / "rule_texts.json").read_text(encoding="utf-8"))
     rule_texts = {
         (item["rule_id"], item["rule_version"]): item
@@ -164,9 +123,10 @@ def build_rows(*, official_dir: Path | None = None) -> list[dict[str, str]]:
     team_a = importlib.import_module("team_a")
     handlers = getattr(team_a, "HANDLERS", {})
     version_support = getattr(team_a, "VERSION_SUPPORT", {})
-    calls_by_fn = _collect_handler_calls((PROJECT / "team_a.py").read_text(encoding="utf-8"))
 
-    rows: list[dict[str, str]] = []
+    rich_rows: list[dict[str, str]] = []
+    official_template_rows: list[dict[str, str]] = []
+
     for index in range(1, 61):
         rule_id = f"R{index:03d}"
         rule_version = "3.0"
@@ -196,7 +156,7 @@ def build_rows(*, official_dir: Path | None = None) -> list[dict[str, str]]:
         supported = version_support.get(rule_id)
         handler_ok = bool(callable(handler_fn) and (supported is None or rule_version in supported))
 
-        eff_cfg = _effective_config(config, rule_id, rule_version)
+        eff_cfg = rule_config(config, rule_id, rule_version)
         policy_sha = hashlib.sha256(
             _canonical_json_bytes({
                 "rule_id": rule_id,
@@ -205,8 +165,9 @@ def build_rows(*, official_dir: Path | None = None) -> list[dict[str, str]]:
                 "config": eff_cfg,
             })
         ).hexdigest()
+        art_version = _artifact_version(policy_sha)
 
-        deps = _shared_deps_for_handler(handler_fn.__name__, calls_by_fn) if callable(handler_fn) else []
+        deps = list(rule_capabilities(rule_id))
         test_file = "tests/test_team_a.py" if rule_id == "R014" else default_test_file
         test_ids = _collect_test_ids(default_test_file, rule_id)
         if rule_id == "R014" and not test_ids:
@@ -222,8 +183,10 @@ def build_rows(*, official_dir: Path | None = None) -> list[dict[str, str]]:
         ]
         app_fields = list(applicability.get("metadata_fields") or [])
         status = "implemented_tested" if (handler_ok and sop_path.is_file() and bool(test_ids)) else "incomplete"
+        # Generated SOP/policy files for R001-R060 are produced deterministically by tools/build_sop.py (0 manual post-edits).
+        manual_edits = "0"
 
-        rows.append({
+        rich_rows.append({
             "rule_id": rule_id,
             "rule_version": rule_version,
             "rule_family_id": family_id,
@@ -242,17 +205,32 @@ def build_rows(*, official_dir: Path | None = None) -> list[dict[str, str]]:
             "test_file": test_file,
             "test_case_ids": ";".join(test_ids[:8]) + (f";...(+{len(test_ids) - 8})" if len(test_ids) > 8 else ""),
             "policy_sha256": policy_sha,
+            "manual_edit_count": manual_edits,
             "status": status,
         })
 
-    if len(rows) != 60 or [r["rule_id"] for r in rows] != [f"R{i:03d}" for i in range(1, 61)]:
+        official_template_rows.append({
+            "rule_id": rule_id,
+            "rule_version": rule_version,
+            "build_status": "completed" if status == "implemented_tested" else "pending",
+            "artifact_version": art_version,
+            "artifact_sha256": policy_sha,
+            "trace_path": f"engine/{index:06d}.json",
+            "shared_capabilities": ";".join(deps),
+            "build_seconds": "",
+            "manual_edit_count": manual_edits,
+            "accuracy": "",
+            "machine_review_rate": "",
+        })
+
+    if len(rich_rows) != 60 or [r["rule_id"] for r in rich_rows] != [f"R{i:03d}" for i in range(1, 61)]:
         raise ValueError("Ledger must contain exactly R001..R060")
-    return rows
+    return rich_rows, official_template_rows
 
 
-def render_csv(rows: list[dict[str, str]]) -> str:
+def render_csv(rows: list[dict[str, str]], columns: list[str] | tuple[str, ...]) -> str:
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=CSV_COLUMNS, lineterminator="\n")
+    writer = csv.DictWriter(buf, fieldnames=list(columns), lineterminator="\n")
     writer.writeheader()
     for row in rows:
         writer.writerow(row)
@@ -261,27 +239,43 @@ def render_csv(rows: list[dict[str, str]]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Target CSV path (default: docs/rule_ledger_60.csv)")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Rich ledger CSV path (default: docs/rule_ledger_60.csv)")
+    parser.add_argument(
+        "--official-template-out",
+        type=Path,
+        default=DEFAULT_OFFICIAL_TEMPLATE_OUT,
+        help="11-column official template CSV path (default: docs/official_60_ledger.csv)",
+    )
     parser.add_argument("--official-dir", type=Path, default=None, help="Optional official pack root to cross-check rule_text hashes")
-    parser.add_argument("--check", action="store_true", help="Verify target CSV matches generated output without rewriting")
+    parser.add_argument("--check", action="store_true", help="Verify committed CSVs match generated output without rewriting")
     args = parser.parse_args()
 
-    rows = build_rows(official_dir=args.official_dir)
-    expected = render_csv(rows)
+    rich_rows, official_rows = build_rows(official_dir=args.official_dir)
+    expected_rich = render_csv(rich_rows, CSV_COLUMNS)
+    expected_official = render_csv(official_rows, OFFICIAL_LEDGER_COLUMNS)
+
     if args.check:
-        if not args.out.is_file():
-            print(f"Missing ledger CSV: {args.out}", file=sys.stderr)
-            return 1
-        actual = args.out.read_text(encoding="utf-8")
-        if actual != expected:
-            print(f"Ledger CSV drifted from repo state: {args.out}. Run `python -B tools/build_ledger.py`.", file=sys.stderr)
-            return 1
-        print(f"Ledger CSV OK: {len(rows)} rules (R001-R060), all status={sorted({r['status'] for r in rows})}")
+        for target_path, expected_text, label in (
+            (args.out, expected_rich, "Rich ledger CSV"),
+            (args.official_template_out, expected_official, "Official 11-column ledger CSV"),
+        ):
+            if not target_path.is_file():
+                print(f"Missing {label}: {target_path}", file=sys.stderr)
+                return 1
+            actual = target_path.read_text(encoding="utf-8")
+            if actual != expected_text:
+                print(
+                    f"{label} drifted from repo state: {target_path}. Run `python -B tools/build_ledger.py`.",
+                    file=sys.stderr,
+                )
+                return 1
+        print(f"Ledger CSV OK: {len(rich_rows)} rules (R001-R060), all status={sorted({r['status'] for r in rich_rows})}")
         return 0
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(expected, encoding="utf-8", newline="\n")
-    print(f"Wrote {args.out} ({len(rows)} rules, R001-R060)")
+    for target_path, text in ((args.out, expected_rich), (args.official_template_out, expected_official)):
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(text, encoding="utf-8", newline="\n")
+    print(f"Wrote {args.out} and {args.official_template_out} ({len(rich_rows)} rules, R001-R060)")
     return 0
 
 

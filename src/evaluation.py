@@ -129,6 +129,15 @@ def evaluate_command(args, protocol):
         "purpose": "evaluation",
         "inputs_dir": str(args.inputs.resolve().parent),
     }
+    if getattr(args, "artifacts", None):
+        from .artifacts import load_artifacts
+        from .versions import resolve_artifacts
+
+        resolved_artifacts = load_artifacts(resolve_artifacts(args.artifacts, protocol), protocol)
+        context["artifact_versions"] = {
+            f"{rid}@{ver}": item["artifact_version"]
+            for (rid, ver), item in resolved_artifacts.items()
+        }
     if args.baseline_outputs:
         context["baseline_outputs"] = protocol.read_rows(args.baseline_outputs, missing_ok=False)
     if args.repair_inputs:

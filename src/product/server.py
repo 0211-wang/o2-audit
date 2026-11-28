@@ -154,6 +154,16 @@ class ProductRequestHandler(BaseHTTPRequestHandler):
                 if method == "GET" and len(parts) == 2:
                     self._send_json(self.store.list_builds())
                     return
+                if method == "POST" and len(parts) == 3 and parts[2] == "impact":
+                    body = self._read_json_body()
+                    self._send_json(
+                        self.store.analyze_build_impact(
+                            before_config=body.get("before_config"),
+                            after_config=body.get("after_config"),
+                            rule_keys=body.get("rule_keys"),
+                        )
+                    )
+                    return
                 if method == "POST" and len(parts) == 3 and parts[2] == "single":
                     body = self._read_json_body()
                     rule_id = body.get("rule_id")

@@ -4,6 +4,15 @@
   "judge": "team_a:judge",
   "annotator": "src.evidence.annotate_extractor:annotate",
   "iteration_decider": "team_a_iteration:decide",
+  "capabilities": {
+    "model_normalization": "1.0.0",
+    "date_capability": "1.0.0",
+    "unit_capability": "1.0.0",
+    "field_evidence_reader": "1.0.0",
+    "object_relation_carrier": "1.0.0",
+    "bbox_geometry": "1.0.0",
+    "graphics_primitives": "1.0.0"
+  },
   "rules": {
     "B001": {
       "thresholds_mm": {
