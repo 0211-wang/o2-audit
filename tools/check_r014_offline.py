@@ -45,7 +45,8 @@ def main():
     ]
     commands.extend([["test_stage1.py"], ["test_stage4_facts.py", "-v"], ["test_pipeline.py"]])
     for command in commands:
-        result = subprocess.run([sys.executable, "-B", *command], cwd=PROJECT)
+        result = subprocess.run([sys.executable, "-B", *command], cwd=PROJECT,
+                                env=dict(os.environ, PYTHONIOENCODING="utf-8"))
         if result.returncode:
             return result.returncode
     return 0

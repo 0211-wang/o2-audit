@@ -61,7 +61,7 @@ def decide(feedback, tasks, artifacts):
         )
 
     def cli(self, *args, ok=True):
-        env = dict(os.environ, O2_OFFICIAL_DIR=str(self.official), PYTHONPATH=str(self.root))
+        env = dict(os.environ, O2_OFFICIAL_DIR=str(self.official), PYTHONPATH=str(self.root), PYTHONIOENCODING="utf-8")
         run = subprocess.run([sys.executable, "-B", str(PROJECT / "app.py"), *map(str,args)],
                              cwd=self.root, env=env, capture_output=True, text=True, encoding="utf-8",timeout=30)
         if ok:
