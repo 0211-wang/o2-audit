@@ -57,6 +57,7 @@ class EvaluationTests(unittest.TestCase):
             args.extend([flag, str(path)])
         env = os.environ.copy()
         env.pop("PLUGIN_TIMEOUT_SECONDS", None)
+        env["PYTHONIOENCODING"] = "utf-8"
         if timeout:
             env["PLUGIN_TIMEOUT_SECONDS"] = str(timeout)
         return subprocess.run(

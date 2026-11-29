@@ -104,7 +104,7 @@ class AnnotationTests(unittest.TestCase):
         )
 
     def run_cli(self, *args):
-        environment = dict(os.environ, O2_OFFICIAL_DIR=str(self.official_dir))
+        environment = dict(os.environ, O2_OFFICIAL_DIR=str(self.official_dir), PYTHONIOENCODING="utf-8")
         pythonpath = [str(self.workspace), environment.get("PYTHONPATH")]
         environment["PYTHONPATH"] = os.pathsep.join(part for part in pythonpath if part)
         return subprocess.run(
@@ -187,6 +187,7 @@ class AnnotationTests(unittest.TestCase):
         checked = subprocess.run(
             [sys.executable, "-B", str(validator), "--inputs", str(self.input_path),
              "--targets", str(self.targets), "--predictions", str(self.predictions)],
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
             capture_output=True, encoding="utf-8", timeout=30, check=False,
         )
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)

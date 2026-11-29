@@ -161,7 +161,7 @@ class CliIterationTests(unittest.TestCase):
             json.dumps(self.unit, ensure_ascii=False) + "\n", encoding="utf-8")
 
     def cli(self, *args):
-        env = dict(os.environ, O2_OFFICIAL_DIR=str(self.official))
+        env = dict(os.environ, O2_OFFICIAL_DIR=str(self.official), PYTHONIOENCODING="utf-8")
         run = subprocess.run([sys.executable, "-B", str(PROJECT / "app.py"), *map(str, args)],
                              cwd=str(PROJECT), env=env, capture_output=True, text=True,
                              encoding="utf-8", timeout=60)
@@ -220,7 +220,8 @@ class CliIterationTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("O2_OFFICIAL_DIR"), "需要官方规则原文")
     def test_chain_checker_passes_on_the_real_rule_text(self):
         run = subprocess.run([sys.executable, "-B", str(PROJECT / "tools/check_iteration_team.py"), "--json"],
-                             cwd=str(PROJECT), env=dict(os.environ, O2_OFFICIAL_DIR=str(self.official)),
+                             cwd=str(PROJECT), env=dict(os.environ, O2_OFFICIAL_DIR=str(self.official),
+                                                        PYTHONIOENCODING="utf-8"),
                              capture_output=True, text=True, encoding="utf-8", timeout=300)
         self.assertEqual(run.returncode, 0, run.stderr[-2000:])
         report = json.loads(run.stdout)

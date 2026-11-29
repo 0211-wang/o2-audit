@@ -30,12 +30,12 @@ class BatchBuildTests(unittest.TestCase):
             {"rule_id": rid, "version": "3.0", "rule_text": f"Synthetic rule {rid}"}
             for rid in ("R001", "R002", "R014")
         ]
-        self.rules.write_text("".join(json.dumps(rule)+"\n" for rule in self.rule_rows))
+        self.rules.write_text("".join(json.dumps(rule)+"\n" for rule in self.rule_rows), encoding="utf-8")
         self.settings = {
             "mode": "team", "extractor": "src.evidence.ocr_extractor:extract", "judge": "team_a:judge",
             "rule_overrides": {"R002@3.0": {"extractor": "src.evidence.ocr_full:extract"}},
         }
-        self.config.write_text(json.dumps(self.settings))
+        self.config.write_text(json.dumps(self.settings), encoding="utf-8")
 
     def command(self, *args, probe=None):
         executable = [sys.executable, "-B", str(probe or PROJECT/"app.py")]
@@ -43,6 +43,7 @@ class BatchBuildTests(unittest.TestCase):
 
     def run_cli(self, *args, ok=True, probe=None):
         result = subprocess.run(self.command(*args, probe=probe), cwd=self.root,
+                                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                                 capture_output=True, encoding="utf-8", timeout=30)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -84,7 +85,7 @@ class BatchBuildTests(unittest.TestCase):
             json.dumps(self.rule_rows[0]), json.dumps(self.rule_rows[1]), json.dumps(self.rule_rows[0]),
             json.dumps({"rule_id": "R003", "version": "3.0"}), "{damaged json",
         ]
-        self.rules.write_text("\n".join(lines)+"\n")
+        self.rules.write_text("\n".join(lines)+"\n", encoding="utf-8")
         summary, report, output = self.build("bad-records", ok=False)
         self.assertEqual(summary["total"], 1)
         self.assertEqual(summary["counts"], {"completed": 1})
@@ -95,7 +96,7 @@ class BatchBuildTests(unittest.TestCase):
     def test_only_changed_rule_config_gets_a_new_job(self):
         _, before, old = self.build("before")
         self.settings["rule_overrides"]["R002@3.0"]["synthetic_parameter"] = "updated"
-        self.config.write_text(json.dumps(self.settings))
+        self.config.write_text(json.dumps(self.settings), encoding="utf-8")
         summary, after, new = self.build("after")
         self.assertEqual(summary["run"], {"attempted": 1, "reused": 2})
         old_artifacts = load_artifacts(old, self.protocol)
@@ -132,7 +133,7 @@ class BatchBuildTests(unittest.TestCase):
         else:
             code += f"        Path({str(self.root/'running-marker')!r}).touch()\n        time.sleep(60)\n"
         code += "    return original(store,job,protocol)\nbatch._execute=execute\nimport app\nraise SystemExit(app.main())\n"
-        path.write_text(code)
+        path.write_text(code, encoding="utf-8")
         return path
 
     def test_failure_retry_keeps_attempt_history_and_other_jobs(self):

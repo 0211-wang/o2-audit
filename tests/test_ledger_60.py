@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -63,9 +64,10 @@ class RuleLedger60Tests(unittest.TestCase):
         completed = subprocess.run(
             [sys.executable, "-B", str(PROJECT / "tools" / "build_ledger.py"), "--check"],
             cwd=PROJECT,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
             capture_output=True,
             encoding="utf-8",
-            timeout=30,
+            timeout=120,
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)

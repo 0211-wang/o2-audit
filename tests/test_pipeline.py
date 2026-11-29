@@ -60,7 +60,7 @@ class PipelineTests(unittest.TestCase):
         shutil.copytree(FIXTURES / "r014" / "assets", self.workspace / "assets")
 
     def run_cli(self, *args):
-        env = dict(os.environ)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
         pythonpath = [str(self.workspace), env.get("PYTHONPATH")]
         env["PYTHONPATH"] = os.pathsep.join(part for part in pythonpath if part)
         return subprocess.run(

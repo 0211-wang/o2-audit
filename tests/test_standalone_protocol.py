@@ -26,6 +26,7 @@ class StandaloneProtocolTests(unittest.TestCase):
     def run_cli(self, *args, extra_pythonpath=None):
         env = os.environ.copy()
         env.pop("O2_OFFICIAL_DIR", None)
+        env["PYTHONIOENCODING"] = "utf-8"
         if extra_pythonpath:
             existing = env.get("PYTHONPATH")
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(extra_pythonpath), existing) if p)
@@ -216,6 +217,7 @@ class StandaloneProtocolTests(unittest.TestCase):
         completed = subprocess.run(
             [sys.executable, "-B", str(PROJECT / "tools" / "check_env.py")],
             cwd=PROJECT,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
             capture_output=True,
             encoding="utf-8",
             timeout=15,
