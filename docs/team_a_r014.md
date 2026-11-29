@@ -84,7 +84,7 @@ a_result = judge(context, b_result, artifact)
 3. 事实名统一用 `batch_number`（`key` 与 `name` 两种写法本模块都接受）；
 4. 证据字段名请统一为 `evidence_text`：C 的流水线按这个键取值，B 当前 `ocr_extractor.py` 用的是 `text`。
 
-已知待对齐（不属本提交范围）：`src/evidence/ocr_extractor.py` 的 `extract(context, read_material)` 目前按单个 `material_id` 读材料、返回体缺 `unit_id` 与 `missing_materials/conflicts/warnings`，还不是流水线要求的适配器签名，需要 B 补一层 `team_b.py`。
+已对齐（2026-11-29 复核）：流水线适配器入口为 `src/evidence/ocr_full.py` 的 `extract(context, read_material, *, ocr=None)`（`config/team.json` 的 `extractor`，team-0.2），复用 `ocr_extractor.extract(..., extended=True)` 并补 `objects[]`/`relations[]`；抽取结果自带 `unit_id` 与 `missing_materials/conflicts/warnings`（`ocr_extractor.py` 的 `_result`），与 `src/pipeline.py` 的 EXTRACT 契约一致。原计划的 `team_b.py` 层不再需要。
 
 ## 6. 已验证
 

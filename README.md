@@ -87,6 +87,9 @@ python -B "$O2_OFFICIAL_DIR/02_协议与评分/校验工具/validate_submission.
 ## 4. 交接时核对
 
 - 2026-11-24 在 macOS ARM64、Python 3.11.18 环境完成全量单测、R014 真图验收（4/4 + 故障隔离）、B001 双版本联调（公开集 20/20）、标注同源验收（3/3，IoU 全部 ≥ 0.5）、迭代链路校验与 64 单元公开开发集回归（官方校验器 `issues=[]`、`missing_ids=[]`）。
+- 2026-11-28 连续合并 PR #41（产物 SOP 与 11 列台账、传递依赖增量分析、缓存键溯源、Linux 容器 CI）、#42（公开开发集 64/64 对齐）、#43（P4 迭代验收链路：门禁 runner＋两条演练＋隐藏集纪律）、#44（CLI 子命令后置 `--official-dir`、四入口自检、SQLite 句柄释放）。
+- 2026-11-29 Windows 11 中文环境、Python 3.11.9 新环境复现：无 `PYTHONUTF8` 下 `py -3.11 -B tools/check_r014_offline.py --require-team` 退出 0（20 批次 660 tests＋3 个冒烟脚本，21 项条件跳过）；PR #45 修复中文 Windows 子进程 stdio 与夹具落盘的 GBK/UTF-8 失配。
+- 剩余任务：产品控制台 P-TASK-01—16 逐项操作证据（按 docs/spec/07 §7 留痕）；组织方评委体验评审、正式评测与候选选择；提交目录按组织方要求最终核对。封存信息见 docs/spec/08 交付封存清单。
 - `build` / `batch-build` / `iterate` 产物目录均包含可执行 `engine/*.json`、确定性 `sop/*.json`（含 `sop` 与 `build_policy`）、11 列官方格式 `rule_ledger.csv` 以及 `artifact_manifest.json`；`infer` 在运行前逐项复核文件 SHA-256，并在 `.trace.jsonl` 中记录包含规则版本、产物哈希与全部材料内容 SHA-256 的 `cache_key`（防止跨版本或材料变更冒用旧结论）。
 - `predictions.jsonl.trace.jsonl` 可按 `trace_id` 回查单元、产物摘要、`cache_key`、证据以及故障环节。单条执行失败保留为 `error`，同批健康记录继续。无匹配产物时只在 trace 写诊断，命令返回非零。
 - 规则特有参数（如 B001 各版本毫米阈值）与 7 类共享能力版本（`capabilities`）按规则真实 AST 传递依赖切片写入每条 policy，配合 `app.py impact` 与 `batch-build` 实现精确传递依赖选择性重建与无关规则哈希复用。
